@@ -1,0 +1,20 @@
+{
+  "description": "Example pytest + JUnit XML job (runs reprojob's own test suite; adapt paths for your repo)",
+  "paths": [
+    "reprojob",
+    "tests",
+    "examples",
+    "pyproject.toml"
+  ],
+  "workdir": "tests",
+  "command": [
+    "{python}",
+    "-B",
+    "-c",
+    "import os, subprocess, sys; os.chdir('..'); os.makedirs('out/unit-tests', exist_ok=True); rc = subprocess.call([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider', 'tests', '--junitxml=out/unit-tests/junit.xml']); sys.exit(rc)"
+  ],
+  "env": {
+    "PYTHONPATH": "."
+  },
+  "timeout_minutes": 30
+}

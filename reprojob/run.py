@@ -1,0 +1,1249 @@
+"""Run a named, declarative compute job in an isolated working copy and write a manifest.
+
+Job specification schema (``<jobs_dir>/<job>.json``):
+
+Required keys:
+    - ``description`` (str): non-empty human-readable summary.
+    - ``paths`` (list[str]): non-empty list of repository-relative files or directories to copy.
+    - ``workdir`` (str): repository-relative working directory inside one of ``paths``.
+    - ``command`` (list[str]): non-empty command vector; ``"{python}"`` expands to ``sys.executable``.
+    - ``timeout_minutes`` (int): integer timeout between 1 and 720.
+
+Optional keys:
+    - ``env`` (dict[str, str]): extra environment variables merged into the subprocess environment.
+    - ``expect_stdout`` (str): repository-relative file inside ``paths`` that stdout must match.
+    - ``expect_sha256`` (dict[str, str]): output path to 64-hex lower-case SHA-256 digest (cannot
+      match any pattern in ``results_exclude``).
+    - ``results_exclude`` (list[str]): glob patterns of modified/created files omitted from ``results/``.
+    - ``data_branches`` (list[str]): allowed read-only Git data branches mounted at
+      ``<data_dir>/<branch>/``.
+    - ``allowed_data_branches`` (list[str]): per-job allowlist used when project config defines none.
+    - ``data_mode`` (str): ``"symlink"`` (default), ``"hardlink"``, or ``"copy"``.
+    - ``lock`` (dict): lockfile settings (``file``, ``python_prefix``, ``implementation``, ``packages``).
+    - ``kaggle`` (dict): Kaggle settings (``timeout_minutes``, ``slug_prefix``, ``result_dir``,
+      ``enable_gpu``, ``enable_tpu``, ``enable_internet``, ``dataset_sources``,
+      ``competition_sources``, ``kernel_sources``, ``model_sources``).
+
+Exit status:
+    - ``0``: job succeeded and all enforced exact checks passed.
+    - ``2``: invalid job specification, configuration, or CLI arguments.
+    - ``3``: job exited 0, but ``expect_stdout`` or ``expect_sha256`` differed under a matching lock.
+    - ``124``: job exceeded its timeout.
+    - Otherwise: the job's own exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fnmatch
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Collection
+from pathlib import Path
+from typing import Any
+
+from reprojob.config import (
+    VALID_DATA_MODES,
+    ConfigError,
+    LockConfig,
+    ReprojobConfig,
+    load_config,
+    lock_config_from_dict,
+    validate_relpath,
+)
+
+JOB_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+SLUG_PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+RESULT_DIR_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
+BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,100}$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+COMMIT_MARKER = ".reprojob-commit"
+INVENTORY_DIR = ".reprojob-inventories"
+TIMEOUT_EXIT = 124
+MISMATCH_EXIT = 3
+MANIFEST_VERSION = 1
+
+KNOWN_JOB_KEYS = {
+    "description",
+    "paths",
+    "workdir",
+    "command",
+    "timeout_minutes",
+    "env",
+    "kaggle",
+    "expect_stdout",
+    "expect_sha256",
+    "results_exclude",
+    "data_branches",
+    "allowed_data_branches",
+    "data_mode",
+    "lock",
+}
+
+KNOWN_KAGGLE_KEYS = {
+    "timeout_minutes",
+    "slug_prefix",
+    "result_dir",
+    "enable_gpu",
+    "enable_tpu",
+    "enable_internet",
+    "dataset_sources",
+    "competition_sources",
+    "kernel_sources",
+    "model_sources",
+}
+
+
+class JobError(ValueError):
+    """Raised when a job specification, path, or runtime precondition is invalid."""
+
+
+def utc_now() -> str:
+    """Return the current UTC timestamp formatted as ISO-8601 (``YYYY-MM-DDTHH:MM:SSZ``)."""
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: UP017
+
+
+def sha256_file(path: Path) -> str:
+    """Compute and return the lower-case SHA-256 hex digest of ``path``."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def normalize_package_name(name: str) -> str:
+    """Normalize a Python distribution name according to PEP 503."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def safe_relpath(value: object, what: str) -> str:
+    """Validate and normalize a repository-relative POSIX path.
+
+    Rejects empty strings, ``"."``, absolute paths, ``"~"``, backslashes, ``".."``,
+    and ``".git"`` path components.
+    """
+    try:
+        return validate_relpath(value, what)
+    except ConfigError as exc:
+        raise JobError(str(exc)) from exc
+
+
+def validate_branch_name(branch: object, what: str = "data_branches") -> str:
+    """Validate a Git branch or data source identifier."""
+    if not isinstance(branch, str) or not BRANCH_NAME.fullmatch(branch):
+        raise JobError(f"{what}: invalid branch name {branch!r}")
+    parts = branch.split("/")
+    if any(p in ("", ".", "..", ".git") for p in parts):
+        raise JobError(f"{what}: unsafe branch name {branch!r}")
+    return branch
+
+
+def _validate_kaggle_section(kaggle: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(kaggle, dict):
+        raise JobError(f"{path}: kaggle must be an object")
+    unknown = set(kaggle) - KNOWN_KAGGLE_KEYS
+    if unknown:
+        raise JobError(f"{path}: unknown kaggle keys {sorted(unknown)}")
+    out = dict(kaggle)
+    if "timeout_minutes" in out:
+        tm = out["timeout_minutes"]
+        if not isinstance(tm, int) or isinstance(tm, bool) or not 1 <= tm <= 720:
+            raise JobError(f"{path}: kaggle.timeout_minutes must be an integer from 1 to 720")
+    if "slug_prefix" in out:
+        prefix = out["slug_prefix"]
+        if not isinstance(prefix, str) or not SLUG_PREFIX.fullmatch(prefix):
+            raise JobError(
+                f"{path}: kaggle.slug_prefix {prefix!r} must match lower-case letters, digits, '-'"
+            )
+    if "result_dir" in out:
+        rdir = out["result_dir"]
+        if (
+            not isinstance(rdir, str)
+            or not RESULT_DIR_NAME.fullmatch(rdir)
+            or rdir in (".", "..")
+        ):
+            raise JobError(f"{path}: kaggle.result_dir {rdir!r} must be a safe folder name")
+    for flag in ("enable_gpu", "enable_tpu", "enable_internet"):
+        if flag in out and not isinstance(out[flag], bool):
+            raise JobError(f"{path}: kaggle.{flag} must be a boolean")
+    for list_key in (
+        "dataset_sources",
+        "competition_sources",
+        "kernel_sources",
+        "model_sources",
+    ):
+        if list_key in out:
+            val = out[list_key]
+            if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+                raise JobError(f"{path}: kaggle.{list_key} must be a list of non-empty strings")
+    return out
+
+
+def resolve_lock_config(spec: dict[str, Any], config: ReprojobConfig) -> LockConfig:
+    """Merge project-level and job-level lockfile configuration."""
+    job_lock = spec.get("lock")
+    if not job_lock:
+        return config.lock
+    try:
+        merged = lock_config_from_dict(job_lock, base=config.lock)
+    except ConfigError as exc:
+        raise JobError(str(exc)) from exc
+    if merged.file is not None:
+        safe_relpath(merged.file, "lock.file")
+    return merged
+
+
+def parse_job_bytes(
+    name: str,
+    raw: bytes,
+    *,
+    source: str | Path = "<job>",
+    config: ReprojobConfig | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Validate and normalize job specification JSON bytes for ``name``.
+
+    Returns a ``(spec, raw_bytes)`` tuple or raises :class:`JobError`.
+    """
+    if not JOB_NAME.fullmatch(name):
+        raise JobError(f"job name {name!r}: lower-case letters, digits and '-' only")
+    try:
+        spec = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobError(f"{source}: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise JobError(f"{source}: not a JSON object")
+
+    unknown = set(spec) - KNOWN_JOB_KEYS
+    if unknown:
+        raise JobError(f"{source}: unknown keys {sorted(unknown)}")
+    if not isinstance(spec.get("description"), str) or not spec["description"].strip():
+        raise JobError(f"{source}: description missing")
+
+    paths = spec.get("paths")
+    if not isinstance(paths, list) or not paths:
+        raise JobError(f"{source}: paths must be a non-empty list")
+    spec["paths"] = [safe_relpath(p, "paths") for p in paths]
+
+    spec["workdir"] = safe_relpath(spec.get("workdir"), "workdir")
+    if not any(
+        spec["workdir"] == p or spec["workdir"].startswith(p.rstrip("/") + "/")
+        for p in spec["paths"]
+    ):
+        raise JobError(f"{source}: workdir {spec['workdir']!r} is not inside one of the paths")
+
+    cmd = spec.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+        raise JobError(f"{source}: command must be a non-empty list of strings")
+
+    timeout = spec.get("timeout_minutes")
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 720:
+        raise JobError(f"{source}: timeout_minutes must be an integer from 1 to 720")
+
+    env = spec.get("env", {})
+    if not isinstance(env, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+    ):
+        raise JobError(f"{source}: env must map strings to strings")
+    spec["env"] = env
+
+    if "expect_stdout" in spec:
+        exp = safe_relpath(spec["expect_stdout"], "expect_stdout")
+        if not any(exp == p or exp.startswith(p.rstrip("/") + "/") for p in spec["paths"]):
+            raise JobError(f"{source}: expect_stdout {exp!r} is not inside one of the paths")
+        spec["expect_stdout"] = exp
+
+    sums = spec.get("expect_sha256", {})
+    if not isinstance(sums, dict) or not all(
+        isinstance(v, str) and SHA256_HEX.fullmatch(v) for v in sums.values()
+    ):
+        raise JobError(f"{source}: expect_sha256 must map paths to lower-case SHA-256 hex digests")
+    spec["expect_sha256"] = {safe_relpath(k, "expect_sha256"): v for k, v in sums.items()}
+
+    cfg = config or ReprojobConfig()
+    spec_allowed = spec.get("allowed_data_branches")
+    if spec_allowed is not None:
+        if not isinstance(spec_allowed, list):
+            raise JobError(f"{source}: allowed_data_branches must be a list of branch names")
+        spec["allowed_data_branches"] = sorted(
+            {validate_branch_name(b, "allowed_data_branches") for b in spec_allowed}
+        )
+
+    cfg_allowed = set(cfg.data.allowed_branches) | set(cfg.data.refs)
+    effective_allowed = (
+        cfg_allowed if cfg_allowed else set(spec.get("allowed_data_branches", []))
+    )
+
+    data = spec.get("data_branches", [])
+    if not isinstance(data, list):
+        raise JobError(f"{source}: data_branches must be a list of branch names")
+    validated_data = [validate_branch_name(b, "data_branches") for b in data]
+    if validated_data:
+        if not effective_allowed:
+            raise JobError(
+                f"{source}: data_branches requested {validated_data}, "
+                "but no allowed data branches are configured"
+            )
+        disallowed = [b for b in validated_data if b not in effective_allowed]
+        if disallowed:
+            raise JobError(
+                f"{source}: data_branches {disallowed} not in allowed branches "
+                f"{sorted(effective_allowed)}"
+            )
+    spec["data_branches"] = sorted(set(validated_data))
+
+    if "data_mode" in spec and spec["data_mode"] not in VALID_DATA_MODES:
+        raise JobError(f"{source}: data_mode must be one of {VALID_DATA_MODES}")
+
+    if "lock" in spec:
+        try:
+            lock_cfg = lock_config_from_dict(spec["lock"])
+        except ConfigError as exc:
+            raise JobError(f"{source}: {exc}") from exc
+        if lock_cfg.file is not None:
+            safe_relpath(lock_cfg.file, "lock.file")
+
+    excl = spec.get("results_exclude", [])
+    if not isinstance(excl, list) or not all(isinstance(g, str) and g for g in excl):
+        raise JobError(f"{source}: results_exclude must be a list of glob patterns")
+    spec["results_exclude"] = excl
+
+    conflicting = [
+        rel
+        for rel in sorted(spec["expect_sha256"])
+        if any(fnmatch.fnmatch(rel, g) for g in excl)
+    ]
+    if conflicting:
+        raise JobError(
+            f"{source}: expect_sha256 paths cannot also match results_exclude: {conflicting}"
+        )
+
+    spec["kaggle"] = _validate_kaggle_section(spec.get("kaggle", {}), Path(source))
+    return spec, raw
+
+
+def load_job(
+    name: str,
+    jobs_dir: Path,
+    *,
+    config: ReprojobConfig | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Load, validate, and normalize ``<jobs_dir>/<name>.json``.
+
+    Returns a ``(spec, raw_bytes)`` tuple or raises :class:`JobError`.
+    """
+    if not JOB_NAME.fullmatch(name):
+        raise JobError(f"job name {name!r}: lower-case letters, digits and '-' only")
+    path = jobs_dir / f"{name}.json"
+    if not path.is_file():
+        raise JobError(f"no job file {path}")
+    return parse_job_bytes(name, path.read_bytes(), source=path, config=config)
+
+
+def snapshot(tree: Path, *, skip_paths: Collection[str] = ()) -> dict[str, str]:
+    """Return a mapping of relative POSIX file paths to SHA-256 digests under ``tree``."""
+    skip_set = set(skip_paths)
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(tree):
+        rel_root = Path(dirpath).relative_to(tree).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS:
+                continue
+            rel_d = d if rel_root == "." else f"{rel_root}/{d}"
+            if rel_d in skip_set:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.is_file() and not p.is_symlink():
+                out[p.relative_to(tree).as_posix()] = sha256_file(p)
+    return out
+
+
+def _check_no_symlinks(root: Path, rel: str) -> None:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise JobError(f"symlink in input path {cur.relative_to(root).as_posix()!r}")
+    if cur.is_dir():
+        for dirpath, dirnames, filenames in os.walk(cur, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for d in dirnames:
+                dp = Path(dirpath) / d
+                if dp.is_symlink():
+                    raise JobError(f"symlink in input path {dp.relative_to(root).as_posix()!r}")
+            for fn in sorted(filenames):
+                fp = Path(dirpath) / fn
+                if fp.is_symlink():
+                    raise JobError(f"symlink in input path {fp.relative_to(root).as_posix()!r}")
+
+
+def copy_inputs(root: Path, paths: list[str], work: Path) -> None:
+    """Copy declared input files and directories from ``root`` into ``work``."""
+    for rel in paths:
+        _check_no_symlinks(root, rel)
+        src = root / rel
+        if not src.exists():
+            raise JobError(f"input path {rel!r} does not exist under {root}")
+        dst = work / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if src.is_dir():
+                shutil.copytree(
+                    src, dst, ignore=shutil.ignore_patterns(*SKIP_DIRS), dirs_exist_ok=True
+                )
+            else:
+                shutil.copy2(src, dst)
+        except (OSError, shutil.Error) as exc:
+            raise JobError(f"failed to copy input path {rel!r}: {exc}") from exc
+
+
+def _validate_data_tree(src: Path) -> None:
+    src_resolved = src.resolve()
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if entry.is_symlink():
+                raw_target = os.readlink(entry)
+                if Path(raw_target).is_absolute():
+                    raise JobError(f"absolute symlink in data tree: {entry}")
+                try:
+                    resolved = entry.resolve()
+                except OSError as exc:
+                    raise JobError(f"invalid symlink in data tree: {entry}") from exc
+                if not resolved.is_relative_to(src_resolved):
+                    raise JobError(f"escaping symlink in data tree: {entry}")
+
+
+def _hardlink_tree(src: Path, dst: Path) -> None:
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src)
+        target_dir = dst / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            src_dir = Path(dirpath) / d
+            dst_dir = target_dir / d
+            if src_dir.is_symlink():
+                link_target = os.readlink(src_dir)
+                try:
+                    dst_dir.symlink_to(link_target, target_is_directory=True)
+                except OSError:
+                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            src_file = Path(dirpath) / fn
+            dst_file = target_dir / fn
+            if src_file.is_symlink():
+                link_target = os.readlink(src_file)
+                try:
+                    dst_file.symlink_to(link_target)
+                except OSError:
+                    if src_file.is_file():
+                        shutil.copy2(src_file, dst_file)
+                continue
+            if not src_file.is_file():
+                continue
+            try:
+                os.link(src_file, dst_file)
+            except OSError:
+                shutil.copy2(src_file, dst_file)
+
+
+def data_inventory_path(data_root: Path, branch: str) -> Path:
+    """Return the metadata inventory file path for ``branch`` under ``data_root``."""
+    validate_branch_name(branch, "data_branches")
+    key = hashlib.sha256(branch.encode("utf-8")).hexdigest()
+    return data_root / INVENTORY_DIR / f"{key}.json"
+
+
+def _inventory_digest(
+    branch: str,
+    commit: str,
+    files: dict[str, str],
+    symlinks: dict[str, str],
+) -> str:
+    payload = {
+        "branch": branch,
+        "commit": commit,
+        "files": files,
+        "symlinks": symlinks,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def compute_data_inventory(src: Path, branch: str, commit: str) -> dict[str, Any]:
+    """Compute a deterministic content inventory for a fetched data branch directory."""
+    validate_branch_name(branch, "data_branches")
+    if src.is_symlink() or not src.is_dir():
+        raise JobError(f"data branch {branch!r} directory {src} is missing or a symlink")
+    _validate_data_tree(src)
+    files: dict[str, str] = {}
+    symlinks: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        rel_root = Path(dirpath).relative_to(src)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            entry = Path(dirpath) / d
+            rel = (rel_root / d).as_posix()
+            if entry.is_symlink():
+                symlinks[rel] = os.readlink(entry)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            entry = Path(dirpath) / fn
+            rel = (rel_root / fn).as_posix()
+            if rel == COMMIT_MARKER:
+                if entry.is_symlink() or not entry.is_file():
+                    raise JobError(f"invalid commit marker in data branch {branch!r}")
+                continue
+            if entry.is_symlink():
+                symlinks[rel] = os.readlink(entry)
+            elif entry.is_file():
+                files[rel] = sha256_file(entry)
+            else:
+                raise JobError(f"unsupported file type in data branch {branch!r}: {rel}")
+    return {
+        "inventory_version": 1,
+        "branch": branch,
+        "commit": commit,
+        "files": files,
+        "symlinks": symlinks,
+        "inventory_sha256": _inventory_digest(branch, commit, files, symlinks),
+    }
+
+
+def write_data_inventory(data_root: Path, branch: str, commit: str) -> dict[str, Any]:
+    """Compute and atomically persist the content inventory for ``data_root / branch``."""
+    src = data_root / branch
+    inv = compute_data_inventory(src, branch, commit)
+    inv_path = data_inventory_path(data_root, branch)
+    if inv_path.parent.is_symlink() or inv_path.is_symlink():
+        raise JobError(f"unsafe symlink at data inventory path for {branch!r}")
+    inv_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{inv_path.stem}-", dir=inv_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(inv, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp_path, inv_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return inv
+
+
+def verify_data_inventory(data_root: Path, branch: str, expected_commit: str) -> dict[str, Any]:
+    """Verify ``data_root / branch`` matches its persisted fetch content inventory."""
+    validate_branch_name(branch, "data_branches")
+    src = data_root / branch
+    marker = src / COMMIT_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        raise JobError(
+            f"data branch {branch!r} is missing {COMMIT_MARKER} (run 'reprojob fetch <job>')"
+        )
+    try:
+        marker_commit = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise JobError(f"cannot read commit marker {marker}: {exc}") from exc
+    if marker_commit != expected_commit:
+        raise JobError(
+            f"data branch {branch!r} commit marker changed ({marker_commit!r} != {expected_commit!r})"
+        )
+
+    inv_path = data_inventory_path(data_root, branch)
+    if inv_path.parent.is_symlink() or inv_path.is_symlink() or not inv_path.is_file():
+        raise JobError(
+            f"data branch {branch!r} has no content inventory (run 'reprojob fetch <job>')"
+        )
+    try:
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobError(f"cannot read data inventory for {branch!r}: {exc}") from exc
+    if (
+        not isinstance(inv, dict)
+        or inv.get("inventory_version") != 1
+        or inv.get("branch") != branch
+        or inv.get("commit") != expected_commit
+        or not isinstance(inv.get("files"), dict)
+        or not isinstance(inv.get("symlinks"), dict)
+        or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in inv["files"].items()
+        )
+        or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in inv["symlinks"].items()
+        )
+        or inv.get("inventory_sha256")
+        != _inventory_digest(branch, expected_commit, inv["files"], inv["symlinks"])
+    ):
+        raise JobError(
+            f"invalid or stale content inventory for data branch {branch!r} (re-run 'reprojob fetch <job>')"
+        )
+
+    actual = compute_data_inventory(src, branch, expected_commit)
+    if (
+        actual["files"] != inv["files"]
+        or actual["symlinks"] != inv["symlinks"]
+        or actual["inventory_sha256"] != inv["inventory_sha256"]
+    ):
+        raise JobError(
+            f"mounted data branch {branch!r} contents do not match its fetched inventory "
+            "(re-run 'reprojob fetch <job>')"
+        )
+    return {
+        "commit": expected_commit,
+        "files": len(actual["files"]),
+        "symlinks": len(actual["symlinks"]),
+        "inventory_sha256": actual["inventory_sha256"],
+    }
+
+
+def _mount_data_with_inventory(
+    root: Path,
+    branches: list[str],
+    work: Path,
+    *,
+    data_dir: str = "data-in",
+    mode: str = "symlink",
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    if mode not in VALID_DATA_MODES:
+        raise JobError(f"data_mode {mode!r} must be one of {VALID_DATA_MODES}")
+    safe_data_dir = safe_relpath(data_dir, "data.dir")
+    data_root = root / safe_data_dir
+    commits: dict[str, str] = {}
+    inventories: dict[str, dict[str, Any]] = {}
+    for branch in branches:
+        validate_branch_name(branch, "data_branches")
+        src = data_root / branch
+        marker = src / COMMIT_MARKER
+        if marker.is_symlink() or not marker.is_file():
+            raise JobError(
+                f"data branch {branch!r} was not fetched into {safe_data_dir}/{branch} "
+                "(run 'reprojob fetch <job>')"
+            )
+        try:
+            commit = marker.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise JobError(f"cannot read commit marker {marker}: {exc}") from exc
+        if not commit:
+            raise JobError(f"empty commit marker {marker}")
+        inv_summary = verify_data_inventory(data_root, branch, commit)
+        dst = work / safe_data_dir / branch
+        if dst.exists() or dst.is_symlink():
+            raise JobError(
+                f"data mount path {safe_data_dir}/{branch} collides with job input paths"
+            )
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "symlink":
+            try:
+                dst.symlink_to(src.resolve(), target_is_directory=True)
+            except OSError:
+                _hardlink_tree(src, dst)
+        elif mode == "hardlink":
+            _hardlink_tree(src, dst)
+        else:
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+            copied_inv = compute_data_inventory(dst, branch, commit)
+            if copied_inv["inventory_sha256"] != inv_summary["inventory_sha256"]:
+                raise JobError(
+                    f"copied data branch {branch!r} changed while mounting (re-run 'reprojob fetch <job>')"
+                )
+        commits[branch] = commit
+        inventories[branch] = inv_summary
+    return commits, inventories
+
+
+def mount_data(
+    root: Path,
+    branches: list[str],
+    work: Path,
+    *,
+    data_dir: str = "data-in",
+    mode: str = "symlink",
+) -> dict[str, str]:
+    """Mount fetched data branches into ``work/<data_dir>/<branch>/``.
+
+    ``mode`` controls how data is exposed:
+    - ``"symlink"`` (default): creates a directory symlink (zero copy overhead).
+    - ``"hardlink"``: hard-links individual files (falls back to copy across devices).
+    - ``"copy"``: copies the full directory tree into ``work``.
+
+    Verifies every branch against its persisted content inventory before mounting.
+    Returns ``{branch: commit_sha}``. Raises :class:`JobError` if a branch was not fetched
+    or its contents differ from the inventory.
+    """
+    commits, _ = _mount_data_with_inventory(
+        root,
+        branches,
+        work,
+        data_dir=data_dir,
+        mode=mode,
+    )
+    return commits
+
+
+def git_commit(root: Path) -> str | None:
+    """Return the commit SHA from ``BUNDLE_INFO.json`` or ``git rev-parse HEAD``."""
+    info = root / "BUNDLE_INFO.json"
+    if info.is_file():
+        try:
+            data = json.loads(info.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        commit = data.get("git_commit")
+        return commit if isinstance(commit, str) else None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return res.stdout.strip() or None
+
+
+def git_dirty(root: Path, paths: list[str]) -> bool | None:
+    """Return whether ``paths`` have uncommitted Git changes under ``root``."""
+    if (root / "BUNDLE_INFO.json").is_file():
+        return False
+    try:
+        res = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "-C", str(root), "status", "--porcelain", "--", *paths],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return bool(res.stdout.strip()) if res.returncode == 0 else None
+
+
+def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:
+    """Parse exact ``package==version`` pins from ``root / lockfile``."""
+    pins: dict[str, str] = {}
+    if not lockfile:
+        return pins
+    rel = safe_relpath(lockfile, "lock.file")
+    lock = root / rel
+    if not lock.is_file():
+        raise JobError(f"lockfile {rel!r} does not exist under {root}")
+    try:
+        content = lock.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise JobError(f"cannot read lockfile {rel!r}: {exc}") from exc
+    for line in content.splitlines():
+        m = re.match(
+            r"^([A-Za-z0-9_.-]+)(?:\[[A-Za-z0-9_.,\s-]+\])?\s*==\s*([^\s;#\\]+)",
+            line.strip(),
+        )
+        if m:
+            pins[normalize_package_name(m.group(1))] = m.group(2)
+    return pins
+
+
+def cpu_model() -> str | None:
+    """Return the host CPU model name on Linux, or ``None`` if unavailable."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def mem_total_mb() -> int | None:
+    """Return total host memory in MiB on Linux, or ``None`` if unavailable."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def environment(
+    root: Path,
+    python: str,
+    lock_config: LockConfig | None = None,
+) -> dict[str, Any]:
+    """Inspect the Python interpreter, checked packages, lock status, and host hardware."""
+    lock_cfg = lock_config or LockConfig()
+    checked_packages = [normalize_package_name(p) for p in lock_cfg.packages]
+    probe = (
+        "import importlib.metadata as md, json, platform, sys\n"
+        "pkgs = {}\n"
+        "for name in json.loads(sys.argv[1]):\n"
+        "    try:\n"
+        "        pkgs[name] = md.version(name)\n"
+        "    except md.PackageNotFoundError:\n"
+        "        pkgs[name] = None\n"
+        "print(json.dumps({\n"
+        "    'python': platform.python_version(),\n"
+        "    'implementation': platform.python_implementation(),\n"
+        "    'packages': pkgs,\n"
+        "}))"
+    )
+    try:
+        res = subprocess.run(
+            [python, "-I", "-c", probe, json.dumps(checked_packages)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        interp = json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        interp = {
+            "python": None,
+            "implementation": None,
+            "packages": {p: None for p in checked_packages},
+        }
+
+    pins = lock_pins(root, lock_cfg.file)
+    expected_pkgs = {p: pins.get(p) for p in checked_packages} if lock_cfg.file is not None else {}
+    lock_file_sha256 = (
+        sha256_file(root / safe_relpath(lock_cfg.file, "lock.file"))
+        if lock_cfg.file is not None
+        else None
+    )
+
+    matches: bool | None = None
+    has_lock_check = lock_cfg.file is not None or lock_cfg.python_prefix is not None
+    if has_lock_check:
+        py_ok = True
+        if lock_cfg.python_prefix is not None:
+            py_ok = bool(
+                interp["python"] and interp["python"].startswith(lock_cfg.python_prefix)
+            )
+        impl_ok = interp["implementation"] == lock_cfg.implementation
+        pkgs_ok = True
+        if lock_cfg.file is not None and checked_packages:
+            pkgs_ok = all(
+                pins.get(p) is not None and interp["packages"].get(p) == pins.get(p)
+                for p in checked_packages
+            )
+        matches = py_ok and impl_ok and pkgs_ok
+
+    return {
+        "interpreter": python,
+        "python": interp["python"],
+        "implementation": interp["implementation"],
+        "packages": interp["packages"],
+        "lock_file": lock_cfg.file,
+        "lock_file_sha256": lock_file_sha256,
+        "lock_python_prefix": lock_cfg.python_prefix,
+        "lock_packages": expected_pkgs,
+        "matches_lock": matches,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpus": os.cpu_count(),
+        "cpu_model": cpu_model(),
+        "mem_total_mb": mem_total_mb(),
+        "backend": os.environ.get("REPROJOB_BACKEND", "local"),
+        "github_run": os.environ.get("GITHUB_RUN_ID"),
+        "codespace": os.environ.get("CODESPACE_NAME"),
+    }
+
+
+def resolve_jobs_dir(
+    root: Path,
+    config: ReprojobConfig,
+    jobs_dir: Path | None = None,
+) -> Path:
+    """Resolve the jobs directory from an explicit path or project configuration."""
+    if jobs_dir is not None:
+        return jobs_dir if jobs_dir.is_absolute() else (root / jobs_dir)
+    return root / safe_relpath(config.jobs_dir, "jobs_dir")
+
+
+def list_jobs(
+    root: Path,
+    *,
+    config: ReprojobConfig | None = None,
+    jobs_dir: Path | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return ``(name, spec)`` pairs for all job files in ``jobs_dir`` sorted by name."""
+    cfg = config or load_config(root)
+    directory = resolve_jobs_dir(root, cfg, jobs_dir)
+    out: list[tuple[str, dict[str, Any]]] = []
+    if not directory.is_dir():
+        return out
+    for p in sorted(directory.glob("*.json")):
+        if not p.is_file():
+            continue
+        try:
+            spec, _ = load_job(p.stem, directory, config=cfg)
+        except JobError as exc:
+            print(f"reprojob run: warning: skipping {p.name}: {exc}", file=sys.stderr)
+            continue
+        out.append((p.stem, spec))
+    return out
+
+
+def _rmtree_force(path: Path) -> None:
+    def _make_writable(target: str) -> None:
+        tp = Path(target)
+        if not tp.parent.is_symlink():
+            with contextlib.suppress(OSError):
+                tp.parent.chmod(tp.parent.stat().st_mode | 0o700)
+        if not tp.is_symlink():
+            with contextlib.suppress(OSError):
+                tp.chmod(tp.stat().st_mode | 0o700)
+
+    if sys.version_info >= (3, 12):
+
+        def _on_exc(func: Any, target: str, exc: BaseException) -> None:
+            if isinstance(exc, PermissionError):
+                _make_writable(target)
+                func(target)
+            else:
+                raise exc
+
+        shutil.rmtree(path, onexc=_on_exc)
+    else:
+
+        def _on_err(func: Any, target: str, exc_info: Any) -> None:
+            exc = exc_info[1]
+            if isinstance(exc, PermissionError):
+                _make_writable(target)
+                func(target)
+            else:
+                raise exc
+
+        shutil.rmtree(path, onerror=_on_err)
+
+
+def _default_out_dir(root: Path, job: str) -> Path:
+    parent = root / "out" / "compute"
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        stamp = utc_now().replace(":", "")
+        return Path(tempfile.mkdtemp(prefix=f"{job}-{stamp}-", dir=parent)).resolve()
+    except OSError as exc:
+        raise JobError(f"cannot create output directory under {parent}: {exc}") from exc
+
+
+def run(
+    name: str,
+    root: Path,
+    out: Path,
+    *,
+    keep_work: bool = False,
+    timeout_seconds: float | None = None,
+    config: ReprojobConfig | None = None,
+    jobs_dir: Path | None = None,
+    data_mode: str | None = None,
+) -> int:
+    """Execute job ``name`` from ``root``, writing results and ``manifest.json`` to ``out``.
+
+    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests).
+    """
+    if timeout_seconds is not None and timeout_seconds < 0:
+        raise JobError("timeout_seconds must be non-negative")
+    cfg = config or load_config(root)
+    directory = resolve_jobs_dir(root, cfg, jobs_dir)
+    spec, raw = load_job(name, directory, config=cfg)
+    lock_cfg = resolve_lock_config(spec, cfg)
+    if lock_cfg.file is not None:
+        lock_pins(root, lock_cfg.file)
+
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise JobError(f"output path {out} is not a directory")
+    if out.exists() and any(out.iterdir()):
+        raise JobError(f"output directory {out} is not empty")
+
+    out_resolved = out.resolve()
+    for rel in spec["paths"]:
+        if out_resolved.is_relative_to((root / rel).resolve()):
+            raise JobError(f"output directory {out} must not lie inside input path {rel!r}")
+    data_dir = safe_relpath(cfg.data.dir, "data.dir")
+    for branch in spec["data_branches"]:
+        if out_resolved.is_relative_to((root / data_dir / branch).resolve()):
+            raise JobError(
+                f"output directory {out} must not lie inside data path '{data_dir}/{branch}'"
+            )
+
+    workdir_src = root / spec["workdir"]
+    if workdir_src.is_symlink() or not workdir_src.is_dir():
+        raise JobError(f"workdir {spec['workdir']!r} is not a directory under {root}")
+    expected_stdout_bytes: bytes | None = None
+    if "expect_stdout" in spec:
+        exp_src = root / spec["expect_stdout"]
+        if exp_src.is_symlink() or not exp_src.is_file():
+            raise JobError(
+                f"expect_stdout file {spec['expect_stdout']!r} does not exist under {root}"
+            )
+        expected_stdout_bytes = exp_src.read_bytes()
+
+    pre_git_commit = git_commit(root)
+    pre_inputs_dirty = git_dirty(root, spec["paths"])
+
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise JobError(f"cannot create output directory {out}: {exc}") from exc
+
+    work = out / "work"
+    copy_inputs(root, spec["paths"], work)
+    before = snapshot(work)
+    effective_data_mode = data_mode or spec.get("data_mode") or cfg.data.mode
+    data_commits, data_inputs = _mount_data_with_inventory(
+        root,
+        spec["data_branches"],
+        work,
+        data_dir=data_dir,
+        mode=effective_data_mode,
+    )
+    work_cwd = work / spec["workdir"]
+    if not work_cwd.is_dir():
+        raise JobError(f"workdir {spec['workdir']!r} is not a directory")
+    python = sys.executable
+    cmd = [python if c == "{python}" else c for c in spec["command"]]
+    env = {**os.environ, **spec["env"], "PYTHONDONTWRITEBYTECODE": "1"}
+    started, t0 = utc_now(), time.monotonic()
+    timed_out = False
+    with (out / "stdout.txt").open("wb") as so, (out / "stderr.txt").open("wb") as se:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=work_cwd,
+                stdout=so,
+                stderr=se,
+                env=env,
+                start_new_session=(os.name == "posix"),
+            )
+        except OSError as exc:
+            se.write(f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode())
+            se.flush()
+            code = (
+                127
+                if isinstance(exc, FileNotFoundError)
+                else (126 if isinstance(exc, PermissionError) else 2)
+            )
+        else:
+            eff_timeout = (
+                timeout_seconds
+                if timeout_seconds is not None
+                else spec["timeout_minutes"] * 60
+            )
+            try:
+                code = proc.wait(timeout=eff_timeout)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait()
+                timed_out, code = True, TIMEOUT_EXIT
+    wall = round(time.monotonic() - t0, 3)
+
+    if spec["data_branches"]:
+        data_root = root / data_dir
+        try:
+            for branch in spec["data_branches"]:
+                verify_data_inventory(data_root, branch, data_commits[branch])
+        except JobError:
+            if not keep_work:
+                _rmtree_force(work)
+            raise
+
+    mounted_paths = {f"{data_dir}/{branch}" for branch in spec["data_branches"]}
+    after = snapshot(work, skip_paths=mounted_paths)
+    results: list[dict[str, Any]] = []
+    excluded = 0
+    for rel, digest in sorted(after.items()):
+        if before.get(rel) == digest:
+            continue
+        if any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"]):
+            excluded += 1
+            continue
+        dst = out / "results" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(work / rel, dst)
+        results.append(
+            {
+                "path": rel,
+                "sha256": digest,
+                "bytes": dst.stat().st_size,
+                "status": "changed" if rel in before else "new",
+            }
+        )
+    removed = sorted(set(before) - set(after))
+    env_info = environment(root, python, lock_cfg)
+    enforce = env_info["matches_lock"] is not False
+    stdout_ok: bool | None = None
+    if expected_stdout_bytes is not None:
+        stdout_ok = (out / "stdout.txt").read_bytes() == expected_stdout_bytes
+    sums = {
+        rel: {"expected": h, "got": after.get(rel), "ok": after.get(rel) == h}
+        for rel, h in sorted(spec["expect_sha256"].items())
+    }
+    exact_ok = stdout_ok is not False and all(c["ok"] for c in sums.values())
+    if code == 0 and enforce and not exact_ok:
+        code = MISMATCH_EXIT
+    if not keep_work:
+        _rmtree_force(work)
+    manifest = {
+        "manifest_version": MANIFEST_VERSION,
+        "job": name,
+        "job_file_sha256": hashlib.sha256(raw).hexdigest(),
+        "job_spec": spec,
+        "command": cmd,
+        "git_commit": pre_git_commit,
+        "inputs_dirty": pre_inputs_dirty,
+        "data_branches": data_commits,
+        "data_inputs": data_inputs,
+        "data_mode": effective_data_mode if spec["data_branches"] else None,
+        "started_utc": started,
+        "finished_utc": utc_now(),
+        "wall_seconds": wall,
+        "exit_code": code,
+        "timed_out": timed_out,
+        "environment": env_info,
+        "inputs": {
+            "files": len(before),
+            "sha256_of_listing": hashlib.sha256(
+                json.dumps(before, sort_keys=True).encode()
+            ).hexdigest(),
+            "digests": before,
+        },
+        "results": results,
+        "results_excluded": excluded,
+        "stdout_matches_expected": stdout_ok,
+        "expected_sha256": sums,
+        "expected_sha256_all_ok": all(c["ok"] for c in sums.values()) if sums else None,
+        "exact_checks_enforced": enforce,
+        "removed_inputs": removed,
+        "stdout_sha256": sha256_file(out / "stdout.txt"),
+        "stderr_sha256": sha256_file(out / "stderr.txt"),
+    }
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    if timed_out:
+        note = " (timed out)"
+    elif code == MISMATCH_EXIT:
+        note = " (output differs from expect_stdout or expect_sha256)"
+    elif exact_ok:
+        note = ""
+    else:
+        note = " (exact checks differ; not enforced outside the configured lock)"
+    print(
+        f"job {name}: exit {code}{note}, {wall:.1f} s, "
+        f"{len(results)} result files, manifest {out / 'manifest.json'}"
+    )
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for running or listing compute jobs."""
+    ap = argparse.ArgumentParser(
+        prog="reprojob run",
+        description="Run a named compute job in an isolated working copy.",
+    )
+    ap.add_argument("job", nargs="?", help="job name (<jobs_dir>/<job>.json)")
+    ap.add_argument(
+        "--root",
+        type=Path,
+        default=Path.cwd(),
+        help="repository or bundle root (default: current directory)",
+    )
+    ap.add_argument("--jobs-dir", type=Path, help="override jobs directory")
+    ap.add_argument("--config", type=Path, help="path to reprojob config file")
+    ap.add_argument(
+        "--out",
+        type=Path,
+        help="output directory (default: <root>/out/compute/<job>-<utc>-<id>)",
+    )
+    ap.add_argument(
+        "--keep-work",
+        action="store_true",
+        help="keep the job's working copy under <out>/work",
+    )
+    ap.add_argument(
+        "--data-mode",
+        choices=VALID_DATA_MODES,
+        help="how to expose fetched data branches (default from config: symlink)",
+    )
+    ap.add_argument("--list", action="store_true", help="list available jobs and exit")
+    args = ap.parse_args(argv)
+
+    root = args.root.resolve()
+    try:
+        cfg = load_config(root, args.config)
+        if args.list:
+            for name, spec in list_jobs(root, config=cfg, jobs_dir=args.jobs_dir):
+                print(f"{name:24} {spec['timeout_minutes']:>4} min  {spec['description']}")
+            return 0
+        if not args.job:
+            ap.error("a job name is needed (or --list)")
+        created_default_out = False
+        if args.out is not None:
+            out = args.out.resolve()
+        else:
+            directory = resolve_jobs_dir(root, cfg, args.jobs_dir)
+            spec, _ = load_job(args.job, directory, config=cfg)
+            default_parent = (root / "out" / "compute").resolve()
+            for rel in spec["paths"]:
+                if default_parent.is_relative_to((root / rel).resolve()):
+                    raise JobError(
+                        f"default output directory {default_parent} lies inside input path {rel!r}; "
+                        "pass --out outside inputs"
+                    )
+            out = _default_out_dir(root, args.job)
+            created_default_out = True
+        try:
+            return run(
+                args.job,
+                root,
+                out,
+                keep_work=args.keep_work,
+                config=cfg,
+                jobs_dir=args.jobs_dir,
+                data_mode=args.data_mode,
+            )
+        except JobError:
+            if created_default_out and out.exists() and not any(out.iterdir()):
+                with contextlib.suppress(OSError):
+                    out.rmdir()
+            raise
+    except (JobError, ConfigError) as exc:
+        print(f"reprojob run: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

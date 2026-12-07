@@ -1,0 +1,4 @@
+include LICENSE README.md CHANGELOG.md ROADMAP.md CONTRIBUTING.md SECURITY.md pyproject.toml
+recursive-include tests *.py
+recursive-include examples *
+include docs/DESIGN.md docs/ROADMAP.md

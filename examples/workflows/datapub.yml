@@ -1,0 +1,135 @@
+name: datapub
+# Example GitHub Actions workflow template for publishing a verified Git data branch
+# as a private dataset on Hugging Face (via zero-secret OIDC Trusted Publishers) and/or Kaggle.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Data branch name mapped in [publish.datasets]"
+        required: true
+        type: string
+      target:
+        description: "Destination platform"
+        type: choice
+        options: [both, huggingface, kaggle]
+        default: huggingface
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: datapub-${{ inputs.branch || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${BRANCH}" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve branch ${BRANCH}"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "${BRANCH} is ${sha}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  huggingface:
+    needs: resolve
+    if: inputs.target != 'kaggle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BRANCH: ${{ inputs.branch }}
+      COMMIT: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: databranch
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install reprojob with Hugging Face extra
+        # Pin a published release, or install from a Git tag/commit:
+        # python -m pip install --quiet "reprojob[hf] @ git+https://github.com/<owner>/reprojob.git@v0.1.0"
+        run: python -m pip install --quiet "reprojob[hf]==0.1.0"
+
+      - name: Verify SHA256SUMS and required files
+        run: |
+          set -euo pipefail
+          reprojob publish verify databranch | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish private dataset to Hugging Face
+        env:
+          REPROJOB_HF_NAMESPACE: ${{ vars.REPROJOB_HF_NAMESPACE }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          reprojob publish hf databranch \
+            --branch "$BRANCH" \
+            --commit "$COMMIT" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  kaggle:
+    needs: resolve
+    if: inputs.target != 'huggingface'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BRANCH: ${{ inputs.branch }}
+      COMMIT: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: databranch
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install reprojob with Kaggle extra
+        # Pin a published release, or install from a Git tag/commit:
+        # python -m pip install --quiet "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.1.0"
+        run: python -m pip install --quiet "reprojob[kaggle]==0.1.0"
+
+      - name: Verify SHA256SUMS and required files
+        run: |
+          set -euo pipefail
+          reprojob publish verify databranch | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish private dataset to Kaggle
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          reprojob publish kaggle databranch \
+            --branch "$BRANCH" \
+            --commit "$COMMIT" \
+            | tee -a "$GITHUB_STEP_SUMMARY"

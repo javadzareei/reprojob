@@ -1,0 +1,136 @@
+name: compute
+# Example GitHub Actions workflow template for running named reprojob compute jobs
+# on a GitHub-hosted runner, an optional self-hosted runner, or asynchronously as a
+# private Kaggle kernel (submit and collect are separate short runs so Actions minutes
+# are never spent waiting on long kernels).
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job name (jobs/<job>.json)"
+        required: true
+        default: smoke
+      backend:
+        description: "actions = GitHub runner; self-hosted = self-hosted runner; kaggle-submit = push Kaggle kernel; kaggle-collect = fetch and verify results"
+        type: choice
+        options: [actions, self-hosted, kaggle-submit, kaggle-collect]
+        default: actions
+      submit_run_id:
+        description: "kaggle-collect only: GitHub Actions run ID of the Kaggle submission"
+        required: false
+        default: ""
+      expect_bundle:
+        description: "kaggle-collect only: optional extra check against the bundle_sha256 from submit"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: compute-${{ github.ref }}-${{ inputs.job }}-${{ inputs.backend }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ${{ inputs.backend == 'self-hosted' && 'self-hosted' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.backend == 'self-hosted' && 1440 || 360 }}
+    env:
+      JOB: ${{ inputs.job }}
+      BACKEND: ${{ inputs.backend }}
+      SUBMIT_RUN_ID: ${{ inputs.submit_run_id }}
+      EXPECT_BUNDLE: ${{ inputs.expect_bundle }}
+      OUT_DIR: out/compute/${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install reprojob
+        # Pin a published release, or install from a Git tag/commit:
+        # python -m pip install --quiet "reprojob @ git+https://github.com/<owner>/reprojob.git@v0.1.0"
+        run: python -m pip install --quiet "reprojob==0.1.0"
+
+      - name: Fetch configured data branches
+        if: env.BACKEND == 'actions' || env.BACKEND == 'self-hosted'
+        shell: bash
+        env:
+          REPROJOB_GIT_TOKEN: ${{ github.token }}
+        run: reprojob fetch "$JOB"
+
+      - name: Run compute job on runner
+        if: env.BACKEND == 'actions' || env.BACKEND == 'self-hosted'
+        shell: bash
+        env:
+          REPROJOB_BACKEND: ${{ env.BACKEND == 'self-hosted' && 'self-hosted' || 'github-actions' }}
+        run: reprojob run "$JOB" --out "$OUT_DIR"
+
+      - name: Install Kaggle extra
+        if: startsWith(env.BACKEND, 'kaggle-')
+        shell: bash
+        # Or from Git: "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.1.0"
+        run: python -m pip install --quiet "reprojob[kaggle]==0.1.0"
+
+      - name: Submit Kaggle kernel
+        if: env.BACKEND == 'kaggle-submit'
+        shell: bash
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          reprojob kaggle submit "$JOB" --receipt "$OUT_DIR/submit-receipt.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect and verify Kaggle kernel results
+        if: env.BACKEND == 'kaggle-collect'
+        shell: bash
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! [[ "$SUBMIT_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::provide the run ID of the Kaggle submission"
+            exit 2
+          fi
+          receipt_dir=$(mktemp -d)
+          trap 'rm -rf -- "$receipt_dir"' EXIT
+          gh run download "$SUBMIT_RUN_ID" --name "compute-$JOB-kaggle-submit-$SUBMIT_RUN_ID" --dir "$receipt_dir"
+          unset GH_TOKEN
+          set +e
+          reprojob kaggle collect "$JOB" --out "$OUT_DIR" \
+            --receipt "$receipt_dir/submit-receipt.json" \
+            ${EXPECT_BUNDLE:+--expect-bundle "$EXPECT_BUNDLE"} | tee -a "$GITHUB_STEP_SUMMARY"
+          code=${PIPESTATUS[0]}
+          if [ "$code" = 75 ]; then
+            echo "::notice::the kernel is still running; collect again later"
+            exit 0
+          fi
+          exit "$code"
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          m=$(find "$OUT_DIR" -maxdepth 2 -name manifest.json 2>/dev/null | head -n 1 || true)
+          [ -n "$m" ] && [ -f "$m" ] || exit 0
+          python - "$m" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1], encoding="utf-8"))
+          e = m["environment"]
+          print(f"### {m['job']}: exit {m['exit_code']}{' (timed out)' if m['timed_out'] else ''}, {m['wall_seconds']} s")
+          print(f"commit `{m['git_commit']}`, {len(m['results'])} result files, stdout ok: {m.get('stdout_matches_expected')}, hashes ok: {m.get('expected_sha256_all_ok')} (enforced: {m.get('exact_checks_enforced')})")
+          print(f"{e['backend']}: Python {e['python']} (matches lock: {e['matches_lock']}), {e['cpus']} CPUs, {e['mem_total_mb']} MB")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compute-${{ env.JOB }}-${{ env.BACKEND }}-${{ github.run_id }}
+          path: ${{ env.OUT_DIR }}
+          retention-days: 7
+          if-no-files-found: ignore

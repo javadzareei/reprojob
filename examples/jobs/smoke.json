@@ -1,0 +1,21 @@
+{
+  "description": "Minimal deterministic smoke job checking stdout and producing summary.json",
+  "paths": [
+    "examples/scripts"
+  ],
+  "workdir": "examples/scripts",
+  "command": [
+    "{python}",
+    "-I",
+    "-B",
+    "smoke.py"
+  ],
+  "expect_stdout": "examples/scripts/expected_smoke.txt",
+  "timeout_minutes": 5,
+  "kaggle": {
+    "timeout_minutes": 10,
+    "enable_gpu": false,
+    "enable_tpu": false,
+    "enable_internet": false
+  }
+}

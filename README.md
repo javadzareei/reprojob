@@ -1,0 +1,230 @@
+# reprojob
+
+Run named, declarative compute jobs reproducibly — locally, on a GitHub Actions runner, or offloaded asynchronously to a free private Kaggle kernel (Kaggle's API name for a runnable Notebook/script) — with zero runtime dependencies outside the Python standard library.
+
+## Why reprojob?
+
+Heavy research scripts and data pipelines frequently outgrow free CI minutes or drift silently across machines. `reprojob` packages each job as a small declarative JSON file and runs it in an isolated working copy with:
+
+- **SHA-256 snapshots** of every input file before execution and every created or changed output file afterward.
+- **Structured `manifest.json`** recording the Git commit, dirty status, interpreter, configured package versions, lockfile match status, machine specs, timings, and stdout/stderr digests.
+- **Lock-aware byte-exact checks** (`expect_stdout` and `expect_sha256`): checks that compare stdout and output file hashes byte-for-byte against expected values only when the current Python version prefix (e.g. `3.12.`), runtime implementation (e.g. `CPython`), and configured packages match your pinned lockfile — and record mismatches without failing when running in a different environment (such as a Kaggle container).
+- **Deterministic offline Kaggle bundles**: packs committed files at `HEAD` plus the `reprojob` runner into a POSIX PAX `tar.gz` archive (fixed timestamps and permissions so identical inputs always produce the same `.tar.gz` hash) embedded inside one self-extracting private kernel script, with asynchronous `submit` and `collect` (exit code `75`, the Unix `EX_TEMPFAIL` convention meaning "still pending — try again later") and full SHA-256 verification before accepting results.
+- **Git data branches**: separate Git branches used only to store versioned datasets, extracted cleanly into a local folder via streaming `git archive` without checking them out into your main working tree (removing stale files atomically) and mounted via symlinks by default with zero copy overhead.
+- **Verified private dataset publishing**: checks `SHA256SUMS` plus required licence/terms files before mirroring to private Hugging Face datasets — supporting GitHub Actions OIDC Trusted Publishers (short-lived authentication tokens issued automatically by GitHub Actions via OpenID Connect so you can publish without storing a long-lived API secret) — or private Kaggle datasets.
+
+## How the Workflows Fit Together
+
+1. **Local or CI compute (`fetch` + `run`)**: Store versioned datasets on dedicated Git data branches (for example, an orphan branch created with `git switch --orphan my-data`, containing your data files, `README.md`, `LICENSE`, and `SHA256SUMS`). Run `reprojob fetch <job>` to extract declared branches into `data-in/<branch>/`, then `reprojob run <job>` to execute in an isolated working copy.
+2. **Verified dataset publishing (`publish verify|hf|kaggle`)**: Verify `SHA256SUMS` and required licence/terms files on a dataset folder or checked-out data branch, then mirror it to a **private** Hugging Face or Kaggle dataset.
+3. **Kaggle offload (`kaggle build|submit|status|collect|verify`)**: Offline Kaggle bundles pack only committed files at `HEAD` (capped at `[kaggle].max_bundle_bytes`, default 4 MB) and reject jobs that declare `data_branches`. To use large datasets on Kaggle, first publish the data branch as a private Kaggle dataset with `reprojob publish kaggle`, then attach it in the job spec via `kaggle.dataset_sources` (for example `["your-kaggle-user/my-dataset"]`), which Kaggle mounts under `/kaggle/input/<dataset>/`.
+
+Use Kaggle offload for machine-learning and data-science workloads that comply with its [Acceptable Use Policy](https://www.kaggle.com/aup). Before publishing any dataset, confirm that you have the right to transfer its contents and that your use complies with the destination provider's terms.
+
+## Requirements
+
+- **Python 3.11 or newer** (standard library only at runtime — zero third-party runtime dependencies).
+- **`git` on `PATH`** (required for `reprojob fetch` and `reprojob kaggle build|submit`; used by `reprojob run` to record `git_commit` and `inputs_dirty`, falling back to `null` if unavailable).
+- **Operating systems**: tested in CI on Linux (Ubuntu). macOS and Windows are supported via Python's `pathlib` and `shutil`, with two platform notes:
+  - `cpu_model` and `mem_total_mb` in `manifest.json` read Linux `/proc` files and are recorded as `null` on macOS/Windows.
+  - On Windows, if creating a directory symlink fails without Developer Mode or elevated privileges, `mount_data()` automatically falls back to hard-linking (or copying across devices); you can also pass `--data-mode copy`.
+- **Optional extras** (only needed for remote API commands):
+  - `pip install "reprojob[kaggle]"` — for `reprojob kaggle submit|status|collect` and `reprojob publish kaggle` (requires a current `kaggle` SDK supporting `KAGGLE_API_TOKEN`).
+  - `pip install "reprojob[hf]"` — for `reprojob publish hf`.
+  - `pip install -e ".[dev]"` — for `pytest` and `ruff` during local development.
+
+## Quickstart
+
+Cloning and package installation require network access (or a local checkout/wheel); all post-install commands below run offline with no external accounts or network calls.
+
+### 1. Install from a fresh clone
+
+Clone this repository using its Git clone URL, then open the root of the clone in your shell.
+
+```bash
+python -m pip install -e .
+```
+
+*(Use `python -m pip install -e ".[dev]"` if you also want `pytest` and `ruff`.)*
+
+### 2. List and run the deterministic smoke job
+
+```bash
+reprojob run --list --jobs-dir examples/jobs
+reprojob run smoke --jobs-dir examples/jobs --out out/reprojob-smoke
+cat out/reprojob-smoke/manifest.json
+```
+
+*(On Windows PowerShell, use `Get-Content out\reprojob-smoke\manifest.json` instead of `cat`. The `--out` directory must not already exist and be non-empty, and must not lie inside any input `paths` or mounted data directory; omit `--out` to write to a unique timestamped `out/compute/<job>-<utc>-<id>` directory automatically.)*
+
+What this produces:
+
+- `--list` prints both included example jobs (`smoke` and `unit-tests`, both runnable from the repository root with `--jobs-dir examples/jobs`; `unit-tests` runs `reprojob`'s own test suite as a live pytest + JUnit XML example and requires dev dependencies from `pip install -e ".[dev]"`).
+- `reprojob run smoke` prints `job smoke: exit 0, ...` and writes:
+  - `out/reprojob-smoke/manifest.json` (`"exit_code": 0`, `"stdout_matches_expected": true`)
+  - `out/reprojob-smoke/stdout.txt` (`OK count=10 sum_of_squares=385`) and `stderr.txt`
+  - `out/reprojob-smoke/results/examples/scripts/summary.json` (copied from the job's working copy because it was newly created)
+
+### 3. Build an offline Kaggle kernel bundle
+
+```bash
+reprojob kaggle build smoke --owner your-kaggle-user --out out/kaggle-smoke --jobs-dir examples/jobs
+```
+
+- `--owner` is required even offline because Kaggle's `kernel-metadata.json` must record `"id": "<owner>/<slug_prefix>-<job>"` (here `your-kaggle-user/reprojob-smoke`).
+- Reads the job specification and repository config from committed `HEAD` (unless `--config` or `REPROJOB_CONFIG` is passed), guaranteeing that `bundle_sha256` and `kernel-metadata.json` always reflect the exact same committed snapshot.
+- Writes two files to `out/kaggle-smoke/`:
+  - `reprojob_smoke.py` — self-extracting Python script containing the committed files at `HEAD` plus the `reprojob` runner.
+  - `kernel-metadata.json` — private Kaggle kernel metadata (`"is_private": true`).
+- Prints a JSON summary with `bundle_sha256` and `execution_fingerprint`. Each `kaggle submit` also records a unique submission ID in both the kernel and the receipt (`out/kaggle/receipts/<job>.json` by default). Keep the receipt and pass `--receipt FILE` when collecting from another checkout or CI run. Receipt-based collection checks the ID even when two submissions have identical bundle hashes. With older receipts, submit again to create a receipt with the submission ID.
+
+### 4. Verify the included synthetic example dataset
+
+```bash
+reprojob publish verify examples/dataset
+```
+
+`examples/dataset/` contains a tiny CC0 synthetic fixture (`sample.csv`, `SHA256SUMS`, `README.md`, and `LICENSE`). Each line of `SHA256SUMS` uses standard `sha256sum` format (`<64-hex-sha256>  <relative-path>`, also accepting `./` prefixes). Expected output:
+
+```json
+{
+ "files": 4,
+ "listed": 1,
+ "sidecar_checksums": 0,
+ "bytes": 801,
+ "sha256sums_sha256": "..."
+}
+```
+
+## CLI Reference
+
+Run `reprojob --version` to print the installed version, or `reprojob <subcommand> --help` for full option help.
+
+| Command | Flags | Purpose |
+|---|---|---|
+| `reprojob --version` | — | Print the installed `reprojob` version and exit |
+| `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`) |
+| `reprojob fetch JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--remote NAME` | Fetch a job's configured Git data branches by resolved commit SHA and write content inventories under `<data_dir>/.reprojob-inventories/` |
+| `reprojob kaggle build JOB` | `--owner USER` (req), `--out DIR` (req), `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Build a deterministic offline Kaggle kernel folder from committed `HEAD` |
+| `reprojob kaggle submit JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--receipt FILE` | Build and push a private Kaggle kernel and save a submit receipt (default `out/kaggle/receipts/<job>.json`) |
+| `reprojob kaggle status JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Check the current execution state of a Kaggle kernel |
+| `reprojob kaggle collect JOB` | `--out DIR` (req), `--expect-bundle SHA`, `--receipt FILE`, `--allow-unbound`, `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Download outputs into an empty staging dir, verify against the submit receipt (or `--expect-bundle`), and install into `--out` (exits `75` if pending) |
+| `reprojob kaggle verify DIR` | `--expect-bundle SHA`, `--receipt FILE`, `--result-dir NAME` | Verify an already-downloaded Kaggle output directory (marks unbound inspection with `"unbound": true`) |
+| `reprojob publish verify DIR` | `--root DIR`, `--config FILE`, `--require-file PATH` (repeatable), `--sidecar-suffix SUFFIX` | Verify `SHA256SUMS`, required licence/terms files, and optional sidecar checksums |
+| `reprojob publish hf DIR` | `--dataset NAME` or `--branch BRANCH`, `--commit SHA` (req), `--namespace USER_OR_ORG`, `--source LABEL`, `--root DIR`, `--config FILE` | Mirror verified files to a private Hugging Face dataset |
+| `reprojob publish kaggle DIR` | `--dataset NAME` or `--branch BRANCH`, `--commit SHA` (req), `--source LABEL`, `--root DIR`, `--config FILE` | Mirror verified files to a private Kaggle dataset (checking SDK return status) |
+
+## Configuration, Lockfile Format, and Limits
+
+When `--config` is not passed, `reprojob` loads configuration in order: `BUNDLE_INFO.json` (inside an extracted Kaggle bundle) -> `REPROJOB_CONFIG` -> `<root>/reprojob.toml` -> `<root>/reprojob.json` -> `[tool.reprojob]` in `<root>/pyproject.toml` -> built-in defaults.
+
+See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
+
+- `jobs_dir`: directory containing `<job>.json` specs (default: `jobs`).
+- `[lock]`: optional `file`, `python_prefix` (e.g. `"3.12."`), `implementation` (default: `"CPython"`), and `packages` list checked for exact-match enforcement.
+  - **Lockfile format**: `[lock].file` must exist on disk when configured (missing lockfiles exit `2`) and parses plain `requirements.lock` / `requirements.txt` lines starting with `<package>==<version>` or `<package>[extras]==<version>` (normalizing names per PEP 503; blank lines, `#` comments, and `--hash=...` continuation lines are ignored). Every package listed in `lock.packages` must have an exact pin in the lockfile to satisfy `matches_lock`. `uv.lock`, `poetry.lock`, and PEP 508 environment-marker evaluation are not parsed yet.
+- `[data]`:
+  - `dir`: local extraction folder (default: `data-in`).
+  - `ref_prefix`: private local Git ref namespace where fetched data branches are stored so they stay separate from normal `refs/heads/*` branches (default: `refs/reprojob-data`).
+  - `remote`: Git remote name (default: `origin`; cannot start with `-`).
+  - `mode`: `"symlink"` (default), `"hardlink"`, or `"copy"`.
+  - `allowed_branches`: explicit allowlist of data branch names jobs may request.
+  - `[data.refs]`: optional table mapping a logical branch name to a full remote Git ref (e.g. `sample-data = "refs/tags/v1.0"`; defaults to `refs/heads/<branch>` when omitted; keys listed here are also allowed).
+- `[kaggle]`:
+  - `slug_prefix`: prefix added to the URL-safe Kaggle kernel identifier, forming `<owner>/<slug_prefix>-<job>` (default: `reprojob`).
+  - `result_dir`: subfolder written under `/kaggle/working/` (default: `reprojob-result`).
+  - `max_bundle_bytes`: maximum compressed bundle size in bytes (default: `4000000`, ~4 MB).
+  - `enable_gpu`, `enable_tpu`, `enable_internet`: booleans (all `false` by default).
+- `[publish]`:
+  - `[publish.datasets]`: maps Git data branch names to private dataset slugs on Hugging Face or Kaggle (used with `--branch`).
+  - `required_files`: safe relative files that must exist at the top of the dataset folder (default: `["README.md", "LICENSE"]`).
+  - `meta_files` / `meta_dirs`: safe relative metadata files or folders permitted in the dataset directory without being listed in `SHA256SUMS`.
+  - `sidecar_suffix`: optional extension for companion checksum files (for example `".CHECKSUM"`, matching `<sha256>  <filename>` or `<sha256> *<filename>`, including filenames with spaces) verified alongside data files.
+  - `hf_namespace`: Hugging Face user or organisation namespace (required for OIDC Trusted Publisher token scoping).
+  - `source`: human-readable source repository label (e.g. `"your-org/your-repo"`) recorded in `publish-metadata.json` and dataset descriptions (falls back to `GITHUB_REPOSITORY`).
+
+### Core Limits
+
+- **Job name**: must match `^[a-z0-9][a-z0-9-]{0,40}$`.
+- **`timeout_minutes`**: integer from `1` to `720` (12 hours).
+- **`workdir`**: must name a safe relative **directory** inside one of `paths` (not a regular file) and **cannot** be `.` (because `safe_relpath` rejects `.`). If a tool expects to run at the repository root, set `workdir` to a subfolder inside `paths` and change directory to `..`, as shown in [`examples/jobs/unit-tests.json`](examples/jobs/unit-tests.json).
+- **`results_exclude`**: uses Python's `fnmatch.fnmatch` against relative POSIX output paths (so `*` matches across `/` path separators and case sensitivity follows the host OS). Any path declared in `expect_sha256` cannot also match a pattern in `results_exclude` (conflicting specs are rejected with exit `2`).
+- **Kaggle kernel slug and title**: `<slug_prefix>-<job>` (and the generated kernel title) must be `5` to `50` characters.
+- **Kaggle bundle size**: capped at `kaggle.max_bundle_bytes` (default `4_000_000` bytes).
+- **Dataset commit**: `reprojob publish hf|kaggle --commit` requires a full 40-character lower-case hex Git SHA.
+
+## Environment Variables and Credentials
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `REPROJOB_CONFIG` | all commands | Path to a `reprojob.toml`, `reprojob.json`, or `pyproject.toml` (`[tool.reprojob]`) file (used when `--config` is omitted) |
+| `REPROJOB_BACKEND` | `run` (set automatically in Kaggle bundles) | Backend label stored in `manifest.json["environment"]["backend"]` (default: `"local"`) |
+| `REPROJOB_GIT_TOKEN` | `fetch` | GitHub access token passed via `GIT_CONFIG_*` HTTP header (never CLI args) for private data branches |
+| `GH_TOKEN` | `fetch` (and `datapub.yml`) | Fallback GitHub token for `fetch` when `REPROJOB_GIT_TOKEN` is unset |
+| `REPROJOB_KAGGLE_WORKING` | generated Kaggle script | Overrides `/kaggle/working` when testing a built Kaggle script locally |
+| `KAGGLE_API_TOKEN` | `kaggle submit\|status\|collect`, `publish kaggle` | Required Kaggle API token (see setup note below) |
+| `REPROJOB_HF_NAMESPACE` | `publish hf` | Fallback Hugging Face user/org namespace when `--namespace` and `[publish].hf_namespace` are unset |
+| `REPROJOB_HF_TOKEN` | `publish hf` | Fallback Hugging Face token when OIDC Trusted Publisher auth is unavailable (preferred over `HF_TOKEN`) |
+| `HF_TOKEN` | `publish hf` | Secondary fallback Hugging Face token |
+| `ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | `publish hf` | Set automatically by GitHub Actions when a job has `permissions: id-token: write`; exchanged for a short-lived Trusted Publisher token |
+| `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `CODESPACE_NAME` | `run`, `publish` | Standard platform metadata recorded in `manifest.json` and `publish-metadata.json` |
+
+### Credential Setup Notes
+
+- **Kaggle (`KAGGLE_API_TOKEN`)**: Generate an API token in Kaggle Account Settings and export `KAGGLE_API_TOKEN` (or store it as a GitHub Actions secret). `reprojob` explicitly checks `KAGGLE_API_TOKEN` and refuses to run without it — legacy `KAGGLE_USERNAME`/`KAGGLE_KEY` or `~/.kaggle/kaggle.json` alone are **not** accepted unless `KAGGLE_API_TOKEN` is set.
+- **Hugging Face OIDC Trusted Publishers (recommended on GitHub Actions)**:
+  1. Create the **private** dataset repository on Hugging Face first (OIDC Trusted Publisher tokens are repo-scoped, so `reprojob publish hf` skips `create_repo` and `create_tag` under OIDC auth).
+  2. In that dataset's **Settings -> Trusted Publishers**, register your GitHub repository and workflow filename (e.g. `datapub.yml`).
+  3. Grant `permissions: id-token: write` in the workflow job (see [`examples/workflows/datapub.yml`](examples/workflows/datapub.yml)) and set `[publish].hf_namespace` or `REPROJOB_HF_NAMESPACE`.
+  4. If OIDC exchange fails or you run locally, `reprojob` falls back to `REPROJOB_HF_TOKEN` or `HF_TOKEN` (which can also create missing private repos and tags).
+
+## Exit Codes
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (all enforced checks passed) |
+| `1` | Verification failure (`kaggle verify`, `publish verify`) or Kaggle/publish runtime error |
+| `2` | Invalid CLI usage, bad job spec or config, missing configured lockfile, symlinked/unsafe inputs, non-empty `--out` directory, or Git error |
+| `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`) |
+| `75` | Kaggle kernel is still queued or running (`EX_TEMPFAIL` — run `reprojob kaggle collect` again later) |
+| `124` | Job exceeded `timeout_minutes` (kills the job's process group on POSIX) |
+| *other* | The compute job's own non-zero exit code (or `126`/`127` if `command[0]` cannot be executed) |
+
+## Security Notes
+
+- **Not a sandbox or container**: `reprojob run` isolates only the working directory (`<out>/work`). The job runs as your current OS user with your environment, network, and filesystem permissions.
+- **Never put secrets in job `env`**: `reprojob run` writes `job_spec` (including its `env` map) verbatim into `manifest.json`. Pass credentials via process environment variables or CI secrets, never in `<job>.json`.
+- **Symlink rejection**: `reprojob run` rejects symlinks in declared input `paths` (and `mount_data` rejects symlinks escaping the fetched data tree), `reprojob kaggle bundle` rejects committed symlinks (`120000`), and `reprojob kaggle verify` / `reprojob publish verify` reject symlinks before resolving paths.
+- **Data-branch mounts and content inventories**: `reprojob fetch` archives the resolved commit SHA and writes a SHA-256 content inventory; `reprojob run` verifies mounted data against that inventory before mounting and re-verifies shared sources after execution. Default `symlink` (and `hardlink`) mounts still share OS permissions (`chmod 0o444` is planned for 0.3.0), so pass `--data-mode copy` (or set `data_mode = "copy"`) when a job might write into data paths.
+- **Kaggle result isolation and receipt binding**: `reprojob kaggle collect` requires a fresh empty `--out` directory, downloads into a clean staging directory, refuses empty downloads or unlisted files under `results/`, reconciles `kaggle_bootstrap.json` with `manifest.json`, and checks the submission ID against the receipt. Where the Kaggle SDK supports versioned kernel refs, collection requests the version recorded in the receipt. Use the receipt to identify a specific execution. `--expect-bundle` alone does not identify an execution, and `--allow-unbound` enables inspection without either check.
+- **OIDC redirect guard**: `reprojob publish hf` requires `https://` URLs and refuses HTTP redirects on credentialed OIDC token exchange calls.
+- See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [docs/DESIGN.md](docs/DESIGN.md) for path safety, symlink rejection, SHA-256 verification, and private-only dataset guards.
+
+## Troubleshooting
+
+- **`matches_lock: false` and `exact_checks_enforced: false`**: Your Python prefix, implementation, or checked package versions differ from `[lock]`. `reprojob` still runs the job and records exact-check outcomes in `manifest.json`, without failing with exit `3`. Inspect `manifest.json["environment"]` to see which version differed.
+- **Exit code `3` (`output differs from expect_stdout or expect_sha256`)**: Your runtime matches the lock (or no lock is configured), so exact checks are enforced. Compare `<out>/stdout.txt` against `expect_stdout` and inspect `manifest.json["expected_sha256"]`.
+- **Exit code `75` on `reprojob kaggle collect`**: Normal — the Kaggle kernel is still `queued`, `running`, or `new_script`. Wait and re-run `collect` later (the [example compute workflow](examples/workflows/compute.yml) collects using the `submit_run_id` of the workflow run that saved the receipt and treats `75` as a non-fatal notice).
+- **`no submit receipt found` or `submit receipt is for commit ...` on `reprojob kaggle collect`**: `collect` refuses unbound or stale runs by default. Re-run `reprojob kaggle submit`, pass `--receipt <file>` / `--expect-bundle <sha>`, or pass `--allow-unbound` explicitly.
+- **`contents do not match its fetched inventory` / `has no content inventory`**: A mounted data branch directory was modified after `fetch` or created without an inventory; re-run `reprojob fetch <job>`.
+- **`not committed at HEAD: [...]` or `uncommitted_changes: true` on `kaggle build|submit`**: Kaggle bundles pack only committed files at `HEAD` via `git show`. Commit your job spec, config, and input paths first, and make sure `--root` points to the Git repository root and `--jobs-dir` points to your jobs folder.
+- **`bundle is ... bytes, more than ...`**: The compressed bundle exceeded `[kaggle].max_bundle_bytes` (default 4 MB). Narrow `paths`, move data out of Git into a private Kaggle dataset (`reprojob publish kaggle` + `kaggle.dataset_sources`), or raise `max_bundle_bytes` in `reprojob.toml`.
+- **`output directory ... is not empty`**: `reprojob run` and `reprojob kaggle collect` refuse to overwrite previous results. Remove the folder, choose a fresh `--out`, or omit `--out` on `reprojob run` for a unique timestamped folder.
+- **Windows symlink errors**: `mount_data()` automatically falls back to hardlinks/copies when `Path.symlink_to` raises `OSError`, or you can pass `--data-mode copy` explicitly.
+- **`KAGGLE_API_TOKEN is not set`**: Export `KAGGLE_API_TOKEN` in your environment; `~/.kaggle/kaggle.json` alone is not read by `reprojob`.
+
+## Documentation
+
+- [Architecture, schemas, and security invariants](docs/DESIGN.md)
+- [Contributing guide](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Roadmap and good first issues](ROADMAP.md)
+- [Example specs, dataset, and GitHub Actions templates](examples/)
+
+## AI use
+
+AI coding agents helped write the code, documentation, and tests. People and other AI reviewers reviewed the work. The MIT licence provides the software without warranty.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,63 @@
+# Example reprojob configuration.
+# Place reprojob.toml at the root of your repository (or under [tool.reprojob] in pyproject.toml).
+
+jobs_dir = "jobs"
+
+[lock]
+# Optional hash-pinned lockfile and exact-check environment constraints.
+# When the runtime Python prefix or checked packages differ from the lock,
+# reprojob still records exact-check results in manifest.json without failing
+# the job solely due to cross-environment floating-point or version drift.
+# file = "locks/requirements.lock"
+# python_prefix = "3.12."
+# implementation = "CPython"
+# packages = ["numpy"]
+
+[data]
+dir = "data-in"
+ref_prefix = "refs/reprojob-data"
+remote = "origin"
+# "symlink" (default) mounts fetched data with zero copy overhead.
+# Note: OS-level read-only permissions (chmod 0o444) are not enforced yet;
+# use "copy" if a job script might write into the mounted data directory.
+# Other valid values: "hardlink", "copy".
+mode = "symlink"
+# Declare allowed data branches explicitly. Any external source stored on a
+# data branch should permit automated collection and storage under its terms
+# (for example, CC0 public-domain data: https://creativecommons.org/publicdomain/zero/1.0/).
+allowed_branches = ["synthetic-sample-data"]
+# Optional mapping from a logical branch name to an explicit remote Git ref
+# (defaults to "refs/heads/<branch>" when omitted). Keys here are also allowed.
+# [data.refs]
+# synthetic-sample-data = "refs/tags/sample-v1"
+
+[kaggle]
+slug_prefix = "reprojob"
+result_dir = "reprojob-result"
+max_bundle_bytes = 4000000
+enable_gpu = false
+enable_tpu = false
+enable_internet = false
+
+[publish]
+# Map Git data branch names to private dataset slugs on Hugging Face or Kaggle.
+required_files = ["README.md", "LICENSE"]
+# Metadata files/directories permitted in a dataset folder without being listed in SHA256SUMS.
+meta_files = [
+    "SHA256SUMS",
+    "README.md",
+    "LICENSE",
+    "manifest.json",
+    "provenance.json",
+    "publish-metadata.json",
+]
+meta_dirs = []
+# Optional suffix for companion checksum files (e.g. ".CHECKSUM") verified alongside data files.
+# sidecar_suffix = ".CHECKSUM"
+# Hugging Face user or organisation namespace (also required for OIDC Trusted Publishers).
+# hf_namespace = "your-hf-username"
+# Source repository label written into publish-metadata.json (falls back to GITHUB_REPOSITORY).
+# source = "your-org/your-repo"
+
+[publish.datasets]
+synthetic-sample-data = "reprojob-synthetic-sample"
