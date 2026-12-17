@@ -92,6 +92,7 @@ KERNEL = {kernel!r}
 GIT_COMMIT = {commit!r}
 SHA = {sha!r}
 EXECUTION_FINGERPRINT = {execution_fingerprint!r}
+DATASET_SOURCES = {dataset_sources!r}
 {submission_constant}REPROJOB_VERSION = {reprojob_version!r}
 BUNDLE = {bundle!r}
 
@@ -127,6 +128,42 @@ cmd = [
     out,
 ]
 code = subprocess.call(cmd, env=env)
+input_root = os.environ.get("REPROJOB_KAGGLE_INPUT", "/kaggle/input")
+mounted_datasets = []
+for ds_src in DATASET_SOURCES:
+    parts = [p for p in str(ds_src).strip("/").split("/") if p]
+    ds_slug = parts[1] if len(parts) >= 2 else (parts[0] if parts else str(ds_src))
+    ds_dir = os.path.join(input_root, ds_slug)
+    ds_rec = {{"source": ds_src, "slug": ds_slug, "mounted": os.path.isdir(ds_dir), "version": None, "tree_sha256": None}}
+    if os.path.isdir(ds_dir):
+        for meta_name in (".kaggle-version", "dataset-metadata.json"):
+            mp = os.path.join(ds_dir, meta_name)
+            if os.path.isfile(mp):
+                try:
+                    raw_m = open(mp, "r", encoding="utf-8").read().strip()
+                    if meta_name.endswith(".json"):
+                        mobj = json.loads(raw_m)
+                        if isinstance(mobj, dict) and mobj.get("version") is not None:
+                            ds_rec["version"] = str(mobj["version"])
+                    elif raw_m:
+                        ds_rec["version"] = raw_m
+                except Exception:
+                    pass
+                if ds_rec["version"] is not None:
+                    break
+        th = hashlib.sha256()
+        for dp, dns, fns in os.walk(ds_dir):
+            dns.sort()
+            for fn in sorted(fns):
+                fp = os.path.join(dp, fn)
+                rel_fp = os.path.relpath(fp, ds_dir).replace(os.sep, "/")
+                fh_item = hashlib.sha256()
+                with open(fp, "rb") as f_in:
+                    for chunk in iter(lambda: f_in.read(65536), b""):
+                        fh_item.update(chunk)
+                th.update((rel_fp + ":" + fh_item.hexdigest() + chr(10)).encode("utf-8"))
+        ds_rec["tree_sha256"] = th.hexdigest()
+    mounted_datasets.append(ds_rec)
 with open(os.path.join(working, "kaggle_bootstrap.json"), "w", encoding="utf-8") as fh:
     json.dump(
         {{
@@ -139,6 +176,7 @@ with open(os.path.join(working, "kaggle_bootstrap.json"), "w", encoding="utf-8")
             "result_dir": RESULT_DIR,
             "run_job_exit": code,
             "python": platform.python_version(),
+            "mounted_datasets": mounted_datasets,
         }},
         fh,
     )
@@ -519,6 +557,14 @@ def bundle(
             f"bundle is {len(data):,} bytes, more than {cfg.kaggle.max_bundle_bytes:,}: "
             "narrow the job's paths or increase kaggle.max_bundle_bytes"
         )
+    expected_outputs: dict[str, Any] = {
+        "expect_stdout_sha256": (
+            hashlib.sha256(_git(root, "show", commit + ":" + spec["expect_stdout"])).hexdigest()
+            if spec.get("expect_stdout")
+            else None
+        ),
+        "expect_sha256": dict(spec.get("expect_sha256", {})),
+    }
     info: dict[str, Any] = {
         "git_commit": commit,
         "job": job,
@@ -529,6 +575,7 @@ def bundle(
         "bundle_bytes": len(data),
         "uncommitted_changes": bool(dirty),
         "kaggle": settings,
+        "expected_outputs": expected_outputs,
         "timeout_minutes": spec["timeout_minutes"],
         "reprojob_version": __version__,
     }
@@ -572,6 +619,7 @@ def _write_kernel(
             kernel=kernel_id,
             sha=info["bundle_sha256"],
             execution_fingerprint=fingerprint,
+            dataset_sources=settings["dataset_sources"],
             submission_constant=f"SUBMISSION_ID = {submission_id!r}\n" if submission_id else "",
             submission_field='            "submission_id": SUBMISSION_ID,\n' if submission_id else "",
             reprojob_version=info["reprojob_version"],
@@ -701,6 +749,19 @@ def _load_submit_receipt(
         )
     if expected_owner is not None and owner != expected_owner.lower():
         raise JobError(f"submit receipt {path} is for Kaggle account {owner!r}, not {expected_owner!r}")
+    exp_out = raw.get("expected_outputs")
+    if exp_out is not None:
+        if not isinstance(exp_out, dict):
+            raise JobError(f"malformed expected_outputs in submit receipt {path}")
+        exp_stdout_sha = exp_out.get("expect_stdout_sha256")
+        if exp_stdout_sha is not None and (not isinstance(exp_stdout_sha, str) or not SHA256_HEX.fullmatch(exp_stdout_sha)):
+            raise JobError(f"malformed expect_stdout_sha256 in submit receipt {path}")
+        exp_sums = exp_out.get("expect_sha256", {})
+        if not isinstance(exp_sums, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) or not SHA256_HEX.fullmatch(v)
+            for k, v in exp_sums.items()
+        ):
+            raise JobError(f"malformed expect_sha256 in submit receipt {path}")
     return raw
 
 
@@ -745,6 +806,7 @@ def submit(
         "execution_fingerprint": info["execution_fingerprint"],
         "result_dir": info["kaggle"]["result_dir"],
         "kaggle": info["kaggle"],
+        "expected_outputs": info["expected_outputs"],
         "reprojob_version": info["reprojob_version"],
         "submitted_utc": utc_now(),
     }
@@ -1008,6 +1070,45 @@ def _verify_dir(
                 file=sys.stderr,
             )
             return 1, False
+        exp_out = receipt.get("expected_outputs")
+        if isinstance(exp_out, dict) and int(exit_code) == 0:
+            exp_stdout_sha = exp_out.get("expect_stdout_sha256")
+            if exp_stdout_sha is not None:
+                err = _verify_single_file(res, "stdout.txt", exp_stdout_sha)
+                if err:
+                    print(f"verify: stdout.txt does not match pre-submit expect_stdout ({err})", file=sys.stderr)
+                    return 1, False
+            exp_sums = exp_out.get("expect_sha256") or {}
+            for rel_exp, exp_sha in sorted(exp_sums.items()):
+                try:
+                    safe_rel = safe_relpath(rel_exp, "expect_sha256")
+                except JobError:
+                    print(f"verify: unsafe expect_sha256 path {rel_exp!r}", file=sys.stderr)
+                    return 1, False
+                cand = results_dir / safe_rel
+                if (
+                    _has_symlink_component(results_dir, safe_rel)
+                    or not cand.is_file()
+                    or not cand.resolve().is_relative_to(results_root)
+                    or sha256_file(cand) != exp_sha
+                ):
+                    print(
+                        f"verify: result {safe_rel!r} does not match pre-submit expect_sha256 {exp_sha}",
+                        file=sys.stderr,
+                    )
+                    return 1, False
+        req_ds = list((receipt.get("kaggle") or {}).get("dataset_sources") or [])
+        if req_ds:
+            mounted = boot.get("mounted_datasets")
+            if not isinstance(mounted, list):
+                print("verify: kaggle_bootstrap.json missing mounted_datasets for configured dataset_sources", file=sys.stderr)
+                return 1, False
+            by_src = {m.get("source"): m for m in mounted if isinstance(m, dict) and isinstance(m.get("source"), str)}
+            for ds_src in req_ds:
+                mrec = by_src.get(ds_src)
+                if not mrec or not mrec.get("mounted") or not isinstance(mrec.get("tree_sha256"), str) or not SHA256_HEX.fullmatch(mrec["tree_sha256"]):
+                    print(f"verify: configured dataset {ds_src!r} was not recorded as mounted with a valid fingerprint", file=sys.stderr)
+                    return 1, False
 
     binding = "receipt" if receipt is not None else ("bundle" if expect_bundle else "unbound")
     print(
@@ -1035,6 +1136,7 @@ def _verify_dir(
                 "matches_lock": env.get("matches_lock"),
                 "cpus": env.get("cpus"),
                 "mem_total_mb": env.get("mem_total_mb"),
+                "mounted_datasets": boot.get("mounted_datasets"),
             },
             indent=1,
         )

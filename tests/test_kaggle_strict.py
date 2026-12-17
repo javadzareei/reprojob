@@ -75,6 +75,58 @@ class StrictVerifyTest(unittest.TestCase):
             self.assertEqual(kaggle_mod.main(["verify", str(out), "--strict"]), 3)
 
 
+    def test_substituted_internally_consistent_tree_fails_receipt_verify(self) -> None:
+        out = self.tmp / "substituted"
+        shutil.copytree(self.good, out)
+        res_dir = out / DEFAULT_RESULT_DIR
+        (res_dir / "stdout.txt").write_bytes(b"forged output" + bytes([10]))
+        mpath = res_dir / "manifest.json"
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        manifest["stdout_sha256"] = run_mod.sha256_file(res_dir / "stdout.txt")
+        manifest["stdout_matches_expected"] = True
+        manifest["expected_sha256_all_ok"] = True
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        receipt_path = kaggle_mod.default_receipt_path(self.root, "toy")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = kaggle_mod.verify(out, receipt_path=receipt_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("pre-submit expect_stdout", err.getvalue())
+
+    def test_mounted_dataset_version_recorded_and_enforced(self) -> None:
+        import os
+        from unittest import mock
+        tmp_ds = self.tmp / "ds_case"
+        tmp_ds.mkdir()
+        root_ds = make_repo(
+            tmp_ds,
+            {"toy": toy_job(kaggle={"timeout_minutes": 5, "dataset_sources": ["alice/public-sample"]})},
+        )
+        ds_input = tmp_ds / "kaggle-input" / "public-sample"
+        ds_input.mkdir(parents=True)
+        (ds_input / ".kaggle-version").write_text("42" + chr(10), encoding="utf-8")
+        (ds_input / "data.csv").write_text("a,b" + chr(10) + "1,2" + chr(10), encoding="utf-8")
+        fake = FakeKaggle(tmp_ds)
+        with mock.patch.dict(os.environ, {"REPROJOB_KAGGLE_INPUT": str(tmp_ds / "kaggle-input")}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(kaggle_mod.submit("toy", fake, root_ds), 0)
+        collected = tmp_ds / "collected"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(kaggle_mod.collect("toy", fake, collected, None, root=root_ds), 0)
+        summary = json.loads(buf.getvalue())
+        self.assertEqual(len(summary["mounted_datasets"]), 1)
+        self.assertEqual(summary["mounted_datasets"][0]["source"], "alice/public-sample")
+        self.assertEqual(summary["mounted_datasets"][0]["version"], "42")
+        self.assertTrue(summary["mounted_datasets"][0]["mounted"])
+        bpath = collected / "kaggle_bootstrap.json"
+        boot = json.loads(bpath.read_text(encoding="utf-8"))
+        boot.pop("mounted_datasets", None)
+        bpath.write_text(json.dumps(boot), encoding="utf-8")
+        receipt_path = kaggle_mod.default_receipt_path(root_ds, "toy")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(kaggle_mod.verify(collected, receipt_path=receipt_path), 1)
+
 class LockPackagesTest(unittest.TestCase):
     def test_packages_without_lockfile_is_an_error(self) -> None:
         with self.assertRaises(ConfigError):
