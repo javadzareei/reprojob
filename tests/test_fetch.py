@@ -26,6 +26,20 @@ class FetchDataTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_windows_lock_failure_reports_lock_path(self) -> None:
+        msvcrt = mock.Mock()
+        msvcrt.locking.side_effect = OSError("lock busy")
+        with (
+            mock.patch.dict(sys.modules, {"msvcrt": msvcrt}),
+            mock.patch.object(fetch_mod.os, "name", "nt"),
+            self.assertRaises(run_mod.JobError) as caught,
+            fetch_mod._fetch_lock(self.tmp),
+        ):
+            self.fail("entered the locked section")
+        self.assertIn(str(self.tmp / ".reprojob-fetch.lock"), str(caught.exception))
+        self.assertIn("another", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+
     def _remote_with_data(self, branch: str = "sample-data") -> tuple[Path, str]:
         remote = self.tmp / f"remote-{branch}"
         remote.mkdir()
