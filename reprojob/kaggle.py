@@ -35,8 +35,6 @@ import sys
 import tarfile
 import tempfile
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -92,7 +90,8 @@ KERNEL = {kernel!r}
 GIT_COMMIT = {commit!r}
 SHA = {sha!r}
 EXECUTION_FINGERPRINT = {execution_fingerprint!r}
-{submission_constant}REPROJOB_VERSION = {reprojob_version!r}
+{submission_constant}DATASET_SOURCES = {dataset_sources!r}
+REPROJOB_VERSION = {reprojob_version!r}
 BUNDLE = {bundle!r}
 
 data = base64.b64decode(BUNDLE)
@@ -126,6 +125,73 @@ cmd = [
     "--out",
     out,
 ]
+def _record_mounted_datasets(sources):
+    if not sources:
+        return {{}}
+    input_root = os.environ.get("REPROJOB_KAGGLE_INPUT", "/kaggle/input")
+    env_versions = {{}}
+    raw_env_versions = os.environ.get("KAGGLE_DATASET_VERSIONS")
+    if raw_env_versions:
+        try:
+            parsed = json.loads(raw_env_versions)
+            if isinstance(parsed, dict):
+                env_versions = parsed
+        except ValueError:
+            pass
+    mounted = {{}}
+    for src_name in sources:
+        slug = src_name.split("/")[-1]
+        mount_dir = os.path.join(input_root, slug)
+        version = env_versions.get(src_name)
+        if version is None and os.path.isdir(mount_dir):
+            for mname in ("dataset-metadata.json", ".kaggle-dataset-version", "VERSION"):
+                mpath = os.path.join(mount_dir, mname)
+                if os.path.isfile(mpath):
+                    try:
+                        with open(mpath, encoding="utf-8") as mfh:
+                            txt = mfh.read().strip()
+                        if mname.endswith(".json"):
+                            obj = json.loads(txt)
+                            if isinstance(obj, dict):
+                                version = (
+                                    obj.get("currentVersionNumber")
+                                    or obj.get("versionNumber")
+                                    or obj.get("version")
+                                )
+                        elif txt:
+                            version = int(txt) if txt.isdigit() else txt
+                    except (OSError, ValueError):
+                        pass
+                if version is not None:
+                    break
+        listing = {{}}
+        if os.path.isdir(mount_dir):
+            for dp, dnames, fnames in os.walk(mount_dir):
+                dnames.sort()
+                for fn in sorted(fnames):
+                    fp = os.path.join(dp, fn)
+                    if os.path.isfile(fp) and not os.path.islink(fp):
+                        rel = os.path.relpath(fp, mount_dir).replace(os.sep, "/")
+                        h = hashlib.sha256()
+                        with open(fp, "rb") as dfh:
+                            for chunk in iter(lambda: dfh.read(65536), b""):
+                                h.update(chunk)
+                        listing[rel] = h.hexdigest()
+        mounted[src_name] = {{
+            "mount_path": mount_dir,
+            "present": os.path.isdir(mount_dir),
+            "version": version,
+            "files": len(listing),
+            "sha256_of_listing": (
+                hashlib.sha256(
+                    json.dumps(listing, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if listing
+                else None
+            ),
+        }}
+    return mounted
+
 code = subprocess.call(cmd, env=env)
 with open(os.path.join(working, "kaggle_bootstrap.json"), "w", encoding="utf-8") as fh:
     json.dump(
@@ -135,7 +201,8 @@ with open(os.path.join(working, "kaggle_bootstrap.json"), "w", encoding="utf-8")
             "git_commit": GIT_COMMIT,
             "bundle_sha256": SHA,
             "execution_fingerprint": EXECUTION_FINGERPRINT,
-{submission_field}            "reprojob_version": REPROJOB_VERSION,
+{submission_field}            "mounted_datasets": _record_mounted_datasets(DATASET_SOURCES),
+            "reprojob_version": REPROJOB_VERSION,
             "result_dir": RESULT_DIR,
             "run_job_exit": code,
             "python": platform.python_version(),
@@ -165,15 +232,6 @@ class KaggleClient(Protocol):
         """Return kernel execution logs for ``ref``."""
 
 
-@contextmanager
-def _sdk_call(operation: str) -> Iterator[None]:
-    """Translate SDK exceptions without printing potentially sensitive response bodies."""
-    try:
-        yield
-    except Exception as exc:
-        raise JobError(f"Kaggle {operation} failed ({type(exc).__name__})") from None
-
-
 class RealKaggle:
     """Adapter over the optional ``kaggle`` package; authenticates from ``KAGGLE_API_TOKEN``."""
 
@@ -182,11 +240,10 @@ class RealKaggle:
             raise JobError(
                 "KAGGLE_API_TOKEN is not set (configure a Kaggle API token in the environment)"
             )
-        with _sdk_call("authentication"):
-            from kaggle.api.kaggle_api_extended import KaggleApi
+        from kaggle.api.kaggle_api_extended import KaggleApi
 
-            self.api = KaggleApi()
-            self.api.authenticate()
+        self.api = KaggleApi()
+        self.api.authenticate()
 
     def username(self) -> str:
         """Return the authenticated Kaggle account username."""
@@ -197,14 +254,12 @@ class RealKaggle:
 
     def push(self, folder: Path, timeout_seconds: int) -> tuple[str, int | None, str | None]:
         """Push ``folder`` as a Kaggle kernel with ``timeout_seconds``."""
-        with _sdk_call("push"):
-            r = self.api.kernels_push(str(folder), timeout=str(timeout_seconds))
+        r = self.api.kernels_push(str(folder), timeout=str(timeout_seconds))
         return r.ref, r.version_number, r.error or None
 
     def status(self, ref: str) -> tuple[str, str | None]:
         """Fetch current execution status for kernel ``ref``."""
-        with _sdk_call("status"):
-            r = self.api.kernels_status(ref)
+        r = self.api.kernels_status(ref)
         parts = ref.split("/")
         version = getattr(r, "version_number", None)
         if len(parts) == 3 and version is not None and str(version).removeprefix("v") != parts[2]:
@@ -232,14 +287,30 @@ class RealKaggle:
 
     def output(self, ref: str, path: Path) -> list[str]:
         """Download output files for kernel ``ref`` into ``path``."""
-        with _sdk_call("output"):
-            files, _ = self.api.kernels_output(ref, str(path), force=True, quiet=True)
-            return list(files)
+        files, _ = self.api.kernels_output(ref, str(path), force=True, quiet=True)
+        return list(files)
 
     def logs(self, ref: str) -> str:
         """Fetch text logs for kernel ``ref``."""
-        with _sdk_call("logs"):
-            return str(self.api.kernels_logs(ref))
+        return str(self.api.kernels_logs(ref))
+
+    def dataset_version(self, source: str) -> int | None:
+        """Return the current version number for a Kaggle dataset source, if supported."""
+        dataset_view = getattr(self.api, "dataset_view", None)
+        if not callable(dataset_view):
+            return None
+        owner, sep, slug = source.partition("/")
+        if not sep or not owner or not slug:
+            return None
+        meta = dataset_view(owner, slug)
+        ver = getattr(meta, "current_version_number", None)
+        if ver is None:
+            ver = getattr(meta, "currentVersionNumber", None)
+        if ver is None and isinstance(meta, dict):
+            ver = meta.get("currentVersionNumber") or meta.get("current_version_number")
+        if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+            return ver
+        return None
 
 
 def resolve_kaggle_settings(spec: dict[str, Any], config: ReprojobConfig) -> dict[str, Any]:
@@ -380,8 +451,9 @@ def _execution_fingerprint(
     job: str,
     settings: dict[str, Any],
     reprojob_version: str = __version__,
+    dataset_versions: dict[str, int | str] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "bundle_sha256": bundle_sha256,
         "git_commit": git_commit,
         "job": job,
@@ -389,6 +461,8 @@ def _execution_fingerprint(
         "kernel": kernel,
         "reprojob_version": reprojob_version,
     }
+    if dataset_versions:
+        payload["dataset_versions"] = dataset_versions
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -519,6 +593,12 @@ def bundle(
             f"bundle is {len(data):,} bytes, more than {cfg.kaggle.max_bundle_bytes:,}: "
             "narrow the job's paths or increase kaggle.max_bundle_bytes"
         )
+    expect_stdout_sha256: str | None = None
+    if "expect_stdout" in spec:
+        exp_blob = _git_commit_blob(root, commit, spec["expect_stdout"])
+        if exp_blob is None:
+            raise JobError(f"not committed at HEAD: {[spec['expect_stdout']]}")
+        expect_stdout_sha256 = hashlib.sha256(exp_blob).hexdigest()
     info: dict[str, Any] = {
         "git_commit": commit,
         "job": job,
@@ -531,6 +611,9 @@ def bundle(
         "kaggle": settings,
         "timeout_minutes": spec["timeout_minutes"],
         "reprojob_version": __version__,
+        "expect_stdout_sha256": expect_stdout_sha256,
+        "expect_sha256": dict(sorted(spec.get("expect_sha256", {}).items())),
+        "has_lock": bool(lock_cfg.file),
     }
     return data, info
 
@@ -544,6 +627,7 @@ def _write_kernel(
     config: ReprojobConfig | None = None,
     jobs_dir: Path | None = None,
     submission_id: str | None = None,
+    dataset_version_fn: Any = None,
 ) -> dict[str, Any]:
     """Generate a Kaggle kernel script and ``kernel-metadata.json`` in ``out``."""
     norm_owner = owner.lower()
@@ -551,6 +635,14 @@ def _write_kernel(
         raise JobError(f"Kaggle user name {owner!r} looks invalid")
     data, info = bundle(job, root, config=config, jobs_dir=jobs_dir)
     settings = info["kaggle"]
+    dataset_versions: dict[str, int | str] = {}
+    if callable(dataset_version_fn):
+        for src_name in settings["dataset_sources"]:
+            ver = dataset_version_fn(src_name)
+            if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+                dataset_versions[src_name] = ver
+            elif isinstance(ver, str) and ver.strip():
+                dataset_versions[src_name] = ver.strip()
     slug = kernel_slug(job, settings["slug_prefix"])
     kernel_id = f"{norm_owner}/{slug}"
     fingerprint = _execution_fingerprint(
@@ -560,6 +652,7 @@ def _write_kernel(
         job=job,
         settings=settings,
         reprojob_version=info["reprojob_version"],
+        dataset_versions=dataset_versions or None,
     )
     out.mkdir(parents=True, exist_ok=True)
     code_file = f"{slug.replace('-', '_')}.py"
@@ -574,6 +667,7 @@ def _write_kernel(
             execution_fingerprint=fingerprint,
             submission_constant=f"SUBMISSION_ID = {submission_id!r}\n" if submission_id else "",
             submission_field='            "submission_id": SUBMISSION_ID,\n' if submission_id else "",
+            dataset_sources=settings["dataset_sources"],
             reprojob_version=info["reprojob_version"],
             bundle=base64.b64encode(data).decode(),
         ),
@@ -599,6 +693,7 @@ def _write_kernel(
     )
     info["kernel"] = kernel_id
     info["execution_fingerprint"] = fingerprint
+    info["dataset_versions"] = dataset_versions
     return info
 
 
@@ -683,6 +778,35 @@ def _load_submit_receipt(
         or not isinstance(reprojob_version, str)
     ):
         raise JobError(f"malformed fields in submit receipt {path}")
+    expect_stdout_sha256 = raw.get("expect_stdout_sha256")
+    if expect_stdout_sha256 is not None and (
+        not isinstance(expect_stdout_sha256, str)
+        or not SHA256_HEX.fullmatch(expect_stdout_sha256)
+    ):
+        raise JobError(f"malformed expect_stdout_sha256 in submit receipt {path}")
+    expect_sha256 = raw.get("expect_sha256")
+    if expect_sha256 is not None:
+        if not isinstance(expect_sha256, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and SHA256_HEX.fullmatch(v)
+            for k, v in expect_sha256.items()
+        ):
+            raise JobError(f"malformed expect_sha256 in submit receipt {path}")
+        for rel_k in expect_sha256:
+            safe_relpath(rel_k, "expect_sha256")
+    has_lock = raw.get("has_lock")
+    if has_lock is not None and not isinstance(has_lock, bool):
+        raise JobError(f"malformed has_lock in submit receipt {path}")
+    dataset_versions = raw.get("dataset_versions")
+    if dataset_versions is not None:
+        if not isinstance(dataset_versions, dict) or not all(
+            isinstance(k, str)
+            and (
+                (isinstance(v, int) and not isinstance(v, bool) and v >= 1)
+                or (isinstance(v, str) and bool(v.strip()))
+            )
+            for k, v in dataset_versions.items()
+        ):
+            raise JobError(f"malformed dataset_versions in submit receipt {path}")
     owner, _, slug = kernel.lower().partition("/")
     if not _OWNER_RE.fullmatch(owner) or slug != kernel_slug(job, settings["slug_prefix"]):
         raise JobError(f"invalid kernel in submit receipt {path}")
@@ -693,6 +817,7 @@ def _load_submit_receipt(
         job=job,
         settings=settings,
         reprojob_version=reprojob_version,
+        dataset_versions=dataset_versions or None,
     ) != fingerprint:
         raise JobError(f"invalid execution fingerprint in submit receipt {path}")
     if expected_job is not None and job != expected_job:
@@ -719,6 +844,7 @@ def submit(
         info = _write_kernel(
             job, client.username(), Path(tmp), root,
             config=config, jobs_dir=jobs_dir, submission_id=submission_id,
+            dataset_version_fn=getattr(client, "dataset_version", None),
         )
         timeout_s = int(info["kaggle"]["timeout_minutes"]) * 60
         ref, version, error = client.push(Path(tmp), timeout_s)
@@ -745,6 +871,10 @@ def submit(
         "execution_fingerprint": info["execution_fingerprint"],
         "result_dir": info["kaggle"]["result_dir"],
         "kaggle": info["kaggle"],
+        "dataset_versions": info["dataset_versions"],
+        "expect_stdout_sha256": info["expect_stdout_sha256"],
+        "expect_sha256": info["expect_sha256"],
+        "has_lock": info["has_lock"],
         "reprojob_version": info["reprojob_version"],
         "submitted_utc": utc_now(),
     }
@@ -1009,6 +1139,127 @@ def _verify_dir(
             )
             return 1, False
 
+    manifest_exp_sha = manifest.get("expected_sha256")
+    if isinstance(manifest_exp_sha, dict) and manifest_exp_sha:
+        for rel, entry in manifest_exp_sha.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("ok") is True:
+                try:
+                    safe_rel = safe_relpath(rel, "expected_sha256")
+                except JobError:
+                    print(f"verify: unsafe expected_sha256 path {rel!r}", file=sys.stderr)
+                    return 1, False
+                cand = results_dir / safe_rel
+                if cand.is_file() and sha256_file(cand) != entry.get("expected"):
+                    print(
+                        f"verify: result {safe_rel!r} disagrees with manifest expected_sha256",
+                        file=sys.stderr,
+                    )
+                    return 1, False
+        declared_all_ok = all(
+            isinstance(c, dict) and c.get("ok") is True for c in manifest_exp_sha.values()
+        )
+        if manifest.get("expected_sha256_all_ok") is not declared_all_ok:
+            print(
+                "verify: manifest expected_sha256_all_ok disagrees with expected_sha256 entries",
+                file=sys.stderr,
+            )
+            return 1, False
+    if (
+        exit_code == 0
+        and manifest.get("exact_checks_enforced") is True
+        and (
+            manifest.get("stdout_matches_expected") is False
+            or manifest.get("expected_sha256_all_ok") is False
+        )
+    ):
+        print(
+            "verify: manifest reports exit_code 0 despite failed enforced exact checks",
+            file=sys.stderr,
+        )
+        return 1, False
+
+    if receipt is not None:
+        has_lock = receipt.get("has_lock")
+        if has_lock is False and (
+            env.get("matches_lock") is False or manifest.get("exact_checks_enforced") is False
+        ):
+            print(
+                "verify: output claims unenforced lock mismatch, but the submitted job has no lockfile",
+                file=sys.stderr,
+            )
+            return 1, False
+        lock_relaxed = (
+            has_lock is True
+            and env.get("matches_lock") is False
+            and manifest.get("exact_checks_enforced") is False
+        )
+        exp_stdout_sha = receipt.get("expect_stdout_sha256")
+        if exp_stdout_sha is not None:
+            local_stdout_ok = sha256_file(res / "stdout.txt") == exp_stdout_sha
+            if manifest.get("stdout_matches_expected") is not local_stdout_ok:
+                print(
+                    "verify: stdout.txt does not match pre-submit expect_stdout "
+                    "(manifest disagrees)",
+                    file=sys.stderr,
+                )
+                return 1, False
+            if not local_stdout_ok and exit_code == 0 and not lock_relaxed:
+                print(
+                    "verify: stdout.txt does not match pre-submit expect_stdout",
+                    file=sys.stderr,
+                )
+                return 1, False
+        exp_sha_map = receipt.get("expect_sha256") or {}
+        if exp_sha_map:
+            mismatched: list[str] = []
+            for rel, expected_hash in sorted(exp_sha_map.items()):
+                err = _verify_single_file(results_dir, rel, expected_hash)
+                if err is not None:
+                    mismatched.append(f"{rel} ({err})")
+            local_sha_ok = not mismatched
+            if manifest.get("expected_sha256_all_ok") is not local_sha_ok:
+                print(
+                    "verify: result files do not match pre-submit expect_sha256 "
+                    f"(manifest disagrees): {mismatched[:5]}",
+                    file=sys.stderr,
+                )
+                return 1, False
+            if not local_sha_ok and exit_code == 0 and not lock_relaxed:
+                print(
+                    f"verify: result files do not match pre-submit expect_sha256: {mismatched[:5]}",
+                    file=sys.stderr,
+                )
+                return 1, False
+        expected_sources = receipt["kaggle"].get("dataset_sources") or []
+        expected_versions = receipt.get("dataset_versions") or {}
+        if expected_sources:
+            mounted = boot.get("mounted_datasets")
+            if not isinstance(mounted, dict):
+                print(
+                    "verify: kaggle_bootstrap.json missing mounted_datasets for configured "
+                    "dataset_sources",
+                    file=sys.stderr,
+                )
+                return 1, False
+            for src_name in expected_sources:
+                entry = mounted.get(src_name)
+                if not isinstance(entry, dict):
+                    print(
+                        f"verify: mounted_datasets missing source {src_name!r}",
+                        file=sys.stderr,
+                    )
+                    return 1, False
+                exp_ver = expected_versions.get(src_name)
+                if exp_ver is not None and entry.get("version") != exp_ver:
+                    print(
+                        f"verify: mounted dataset {src_name!r} version {entry.get('version')!r} "
+                        f"does not match receipt {exp_ver!r}",
+                        file=sys.stderr,
+                    )
+                    return 1, False
+
     binding = "receipt" if receipt is not None else ("bundle" if expect_bundle else "unbound")
     print(
         json.dumps(
@@ -1033,6 +1284,8 @@ def _verify_dir(
                 "python": env.get("python"),
                 "packages": env.get("packages"),
                 "matches_lock": env.get("matches_lock"),
+                "dataset_versions": receipt.get("dataset_versions") if receipt is not None else None,
+                "mounted_datasets": boot.get("mounted_datasets"),
                 "cpus": env.get("cpus"),
                 "mem_total_mb": env.get("mem_total_mb"),
             },
