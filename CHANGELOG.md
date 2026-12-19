@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The package version is set in one place, `reprojob/__init__.py`; `pyproject.toml` reads it at build time.
+- CI pins every GitHub Action to a commit, checks out without saved credentials, lints the workflows with zizmor, reports test coverage, and runs the test suite on macOS as well as Linux.
+
 ## 0.2.0 (2026-12-18)
 
 - Runs in Git repositories with no commits record `git_commit: null` rather than `HEAD`; Git commit metadata must be a successful full lowercase SHA-1 or SHA-256 object ID.

@@ -25,7 +25,7 @@ Use Kaggle offload for machine-learning and data-science workloads that comply w
 
 - **Python 3.11.4 or newer** (standard library only at runtime — zero third-party runtime dependencies).
 - **`git` on `PATH`** (required for `reprojob fetch` and `reprojob kaggle build|submit`; used by `reprojob run` to record `git_commit` and `inputs_dirty`, falling back to `null` if unavailable).
-- **Operating systems**: tested in CI on Linux (Ubuntu). macOS and Windows are supported via Python's `pathlib` and `shutil`, with two platform notes:
+- **Operating systems**: tested in CI on Linux (Ubuntu) and macOS. Windows is meant to work through Python's `pathlib` and `shutil`, but it is not tested in CI yet. Two platform notes:
   - `cpu_model` and `mem_total_mb` in `manifest.json` read Linux `/proc` files and are recorded as `null` on macOS/Windows.
   - On Windows, if creating a directory symlink fails without Developer Mode or elevated privileges, `mount_data()` automatically falls back to hard-linking (or copying across devices); you can also pass `--data-mode copy`.
 - **Optional extras** (only needed for remote API commands):
