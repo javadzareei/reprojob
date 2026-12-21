@@ -61,6 +61,7 @@ from reprojob.config import (
     ConfigError,
     LockConfig,
     ReprojobConfig,
+    is_extracted_bundle,
     load_config,
     lock_config_from_dict,
     validate_relpath,
@@ -846,7 +847,7 @@ def mount_data(
 
 def _is_bundle(root: Path) -> bool:
     """Return whether ``root`` is an extracted Kaggle bundle rather than a Git checkout."""
-    return (root / "BUNDLE_INFO.json").is_file() and not (root / ".git").exists()
+    return is_extracted_bundle(root)
 
 
 def git_commit(root: Path) -> str | None:
