@@ -435,13 +435,18 @@ def discover_config_file(root: Path) -> Path | None:
     return None
 
 
+def is_extracted_bundle(root: Path) -> bool:
+    """Whether ``root`` is an extracted Kaggle bundle rather than a Git checkout."""
+    return (root / "BUNDLE_INFO.json").is_file() and not (root / ".git").exists()
+
+
 def load_config(root: Path, config_path: Path | None = None) -> ReprojobConfig:
     """Load :class:`ReprojobConfig` for ``root`` from an explicit file, env var, or defaults."""
     if config_path is not None:
         return config_from_dict(_read_config_file(config_path))
 
     bundle_info = root / "BUNDLE_INFO.json"
-    if bundle_info.is_symlink() or bundle_info.is_file():
+    if is_extracted_bundle(root) and (bundle_info.is_symlink() or bundle_info.is_file()):
         try:
             info = json.loads(_read_text_no_follow(bundle_info))
         except json.JSONDecodeError as exc:
