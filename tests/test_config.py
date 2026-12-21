@@ -22,6 +22,22 @@ class ConfigTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_bundle_info_ignored_in_git_checkout(self) -> None:
+        (self.root / ".git").mkdir()
+        (self.root / "reprojob.toml").write_text('jobs_dir = "fromtoml"\n')
+        (self.root / "BUNDLE_INFO.json").write_text(
+            json.dumps({"config": {"jobs_dir": "elsewhere"}})
+        )
+        cfg = config.load_config(self.root)
+        self.assertEqual(cfg.jobs_dir, "fromtoml")
+
+    def test_bundle_info_used_in_extracted_bundle(self) -> None:
+        (self.root / "BUNDLE_INFO.json").write_text(
+            json.dumps({"config": {"jobs_dir": "frombundle"}})
+        )
+        cfg = config.load_config(self.root)
+        self.assertEqual(cfg.jobs_dir, "frombundle")
+
     def test_defaults_without_config_file(self) -> None:
         cfg = config.load_config(self.root)
         self.assertEqual(cfg.jobs_dir, "jobs")
