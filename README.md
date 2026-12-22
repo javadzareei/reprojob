@@ -52,6 +52,8 @@ python -m pip install -e .
 
 *(Use `python -m pip install -e ".[dev]"` if you also want `pytest` and `ruff`.)*
 
+To write your own job file instead of editing JSON by hand, run `reprojob new train --description "Train the model" --path src --path data/train.csv --timeout-minutes 30 -- python src/train.py`, then `reprojob run train`. `reprojob new` validates the spec exactly as `reprojob run` would before writing `<jobs-dir>/train.json`, and refuses to overwrite an existing file or write through a symlinked jobs directory.
+
 ### 2. List and run the deterministic smoke job
 
 ```bash
@@ -108,6 +110,7 @@ Run `reprojob --version` to print the installed version, or `reprojob <subcomman
 | Command | Flags | Purpose |
 |---|---|---|
 | `reprojob --version` | — | Print the installed `reprojob` version and exit |
+| `reprojob new JOB` | `--description TEXT`, `--path PATH` (repeatable), `--workdir DIR`, `--timeout-minutes N`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a new validated job file without overwriting or following symlinks | | `reprojob new JOB` | `--description TEXT`, `--path PATH` (repeatable), `--workdir DIR`, `--timeout-minutes N`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a new validated job file without overwriting or following symlinks |
 | `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`) |
 | `reprojob fetch JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--remote NAME` | Fetch a job's configured Git data branches by resolved commit SHA and write content inventories under `<data_dir>/.reprojob-inventories/` |
 | `reprojob kaggle build JOB` | `--owner USER` (req), `--out DIR` (req), `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Build a deterministic offline Kaggle kernel folder from committed `HEAD` |

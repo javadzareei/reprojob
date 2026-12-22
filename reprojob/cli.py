@@ -1,6 +1,7 @@
 """Unified command-line interface for reprojob.
 
 Subcommands:
+    - ``reprojob new``: write a new job file from a command line.
     - ``reprojob run``: execute or list named compute jobs.
     - ``reprojob fetch``: fetch a job's configured Git data branches.
     - ``reprojob kaggle {build,submit,status,collect,verify}``: offline Kaggle kernel lifecycle.
@@ -12,9 +13,10 @@ from __future__ import annotations
 import argparse
 import sys
 
-from reprojob import __version__, fetch, kaggle, publish, run
+from reprojob import __version__, fetch, kaggle, newjob, publish, run
 
 _DISPATCH = {
+    "new": newjob.main,
     "run": run.main,
     "fetch": fetch.main,
     "kaggle": kaggle.main,
