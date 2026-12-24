@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import datetime as dt
 import errno
 import fnmatch
@@ -942,6 +943,39 @@ def git_dirty(root: Path, paths: list[str]) -> bool | None:
     return bool(res.stdout.strip()) if res.returncode == 0 else None
 
 
+def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -> bool | None:
+    """Return whether the copied inputs in ``work`` hold the tracked bytes of ``paths`` at ``commit``.
+
+    Compares the copy, not the checkout, so a change made while the inputs were being copied
+    is seen. Files that Git does not track are not compared. ``None`` means Git could not tell.
+    """
+    try:
+        res = subprocess.run(
+            [
+                "git",
+                *GIT_SAFE_OPTIONS,
+                "-C",
+                str(root),
+                "--work-tree",
+                str(work),
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                commit,
+                "--",
+                *paths,
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+            env={**git_env(), "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(res.returncode)
+
+
 def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:
     """Parse exact ``package==version`` pins from ``root / lockfile``."""
     pins: dict[str, str] = {}
@@ -1291,6 +1325,81 @@ def launch_error_text(exc: OSError) -> str:
     return f"{reason} ({name})" if name else reason
 
 
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+MAX_STOP_ROUNDS = 100
+
+
+def _prctl_subreaper(on: bool | None) -> bool | None:
+    """Get (``on`` is None) or set this process's Linux child subreaper flag.
+
+    A subreaper inherits the descendants whose parents exit, even ones that started their
+    own session, so it can still find and stop them. Returns the flag, ``True`` after a
+    successful set, or ``None`` where ``prctl`` is not available.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if on is None:
+            flag = ctypes.c_int(0)
+            if libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(flag), 0, 0, 0) != 0:
+                return None
+            return bool(flag.value)
+        return libc.prctl(PR_SET_CHILD_SUBREAPER, int(on), 0, 0, 0) == 0 or None
+    except (OSError, AttributeError):
+        return None
+
+
+def _children(parent: int, proc: Path = Path("/proc")) -> dict[int, tuple[int, bool]]:
+    """Map each child PID of ``parent`` to its process group and whether it has exited (Linux)."""
+    found: dict[int, tuple[int, bool]] = {}
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return found
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            data = (proc / name / "stat").read_bytes()
+        except OSError:
+            continue
+        # The command name may hold spaces and parentheses; the fields after it do not.
+        fields = data[data.rfind(b")") + 2 :].split()
+        try:
+            if int(fields[1]) == parent:
+                found[int(name)] = (int(fields[2]), fields[0] in (b"Z", b"X"))
+        except (IndexError, ValueError):
+            continue
+    return found
+
+
+def _stop_adopted(known: Collection[int], job_group: int) -> tuple[int, bool]:
+    """Kill and reap this process's children that are not in ``known``.
+
+    With the subreaper flag set, these are the job's descendants whose parents have exited.
+    Returns how many of them were still running outside the job's process group, which
+    ``killpg`` cannot reach, and whether none were left at the end. A process that had
+    already exited by itself is only reaped.
+    """
+    me = os.getpid()
+    outside: set[int] = set()
+    for _ in range(MAX_STOP_ROUNDS):
+        fresh = {pid: info for pid, info in _children(me).items() if pid not in known}
+        if not fresh:
+            return len(outside), True
+        for pid, (pgid, exited) in fresh.items():
+            if pgid != job_group and not exited:
+                outside.add(pid)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        for pid in fresh:
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, 0)
+    return len(outside), False
+
+
 def _execute(
     cmd: list[str],
     cwd: Path,
@@ -1298,6 +1407,7 @@ def _execute(
     out: Path,
     timeout: float,
     max_log_bytes: int,
+    report: dict[str, Any] | None = None,
 ) -> tuple[int, bool, bool, str | None, str | None]:
     """Run ``cmd`` with output captured to ``out``.
 
@@ -1305,9 +1415,21 @@ def _execute(
     and ``stderr.txt`` keeps at most ``max_log_bytes`` bytes. The log error says why a log could
     not be written; the job still runs to its own end. The launch error says why the command
     could not be started at all, and is ``None`` when it started.
+
+    On Linux, this process is a child subreaper while the job runs, so a process the job
+    started in another session is handed to it when its parent exits, and is stopped with the
+    job's own process group. If ``report`` is given, ``report["escaped"]`` counts those
+    processes and ``report["unstopped"]`` says whether any could not be stopped. Other systems
+    stop only the job's process group.
     """
+    if report is None:
+        report = {}
+    report.update(escaped=0, unstopped=False)
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
+    was_subreaper = _prctl_subreaper(None)
+    adopting = was_subreaper is False and _prctl_subreaper(True) is True
+    known = set(_children(os.getpid())) if adopting else set()
     with _open_log(out / "stdout.txt") as so, _open_log(out / "stderr.txt") as se:
         try:
             proc = subprocess.Popen(
@@ -1319,6 +1441,8 @@ def _execute(
                 start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
+            if adopting:
+                _prctl_subreaper(False)
             _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
             code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
             return code, False, False, state["log_error"], launch_error_text(exc)
@@ -1353,6 +1477,13 @@ def _execute(
                 proc.kill()
             proc.wait()
             timed_out, code = True, TIMEOUT_EXIT
+        if adopting:
+            try:
+                escaped, all_stopped = _stop_adopted(known, proc.pid)
+            finally:
+                _prctl_subreaper(False)
+            report.update(escaped=escaped, unstopped=not all_stopped)
+            stopped_leftovers = stopped_leftovers or escaped > 0
         for t in pumps:
             # A process outside the job's group can keep a pipe open; do not wait on it forever.
             t.join(timeout=30)
@@ -1433,6 +1564,14 @@ def run(
 
     work = out / "work"
     copy_inputs(root, spec["paths"], work)
+    # The checkout can change between the Git checks above and the copy; check the copy.
+    inputs_dirty = pre_inputs_dirty
+    if inputs_dirty is False and pre_git_commit is not None and not is_bundle(root):
+        if git_commit(root) != pre_git_commit:
+            inputs_dirty = True
+        else:
+            match = inputs_match_commit(root, pre_git_commit, spec["paths"], work)
+            inputs_dirty = None if match is None else not match
     before_dirs: set[str] = set()
     before = snapshot(work, directories=before_dirs)
     before_exec = _executable_files(work, before)
@@ -1456,6 +1595,7 @@ def run(
         cmd = [python if c == "{python}" else c for c in spec["command"]]
         env = job_environment(spec)
         started, t0 = utc_now(), time.monotonic()
+        stop_report: dict[str, Any] = {}
         code, timed_out, truncated, log_error, launch_error = _execute(
             cmd,
             work_cwd,
@@ -1463,6 +1603,7 @@ def run(
             out,
             timeout_seconds if timeout_seconds is not None else spec["timeout_minutes"] * 60,
             max_log_bytes,
+            stop_report,
         )
         wall = round(time.monotonic() - t0, 3)
         # Popen reports a job killed by signal N as -N. Record 128 + N, the status a shell
@@ -1472,6 +1613,13 @@ def run(
             code = 128 + killed_by
 
         post_errors: list[str] = [] if log_error is None else [log_error]
+        if stop_report.get("escaped"):
+            post_errors.append(
+                f"the job left {stop_report['escaped']} process(es) running outside its process "
+                "group; they were stopped, so files they were writing may be incomplete"
+            )
+        if stop_report.get("unstopped"):
+            post_errors.append("processes the job started could not all be stopped")
         if spec["data_branches"]:
             data_root = root / data_dir
             try:
@@ -1489,7 +1637,7 @@ def run(
         "job_spec": spec,
         "command": cmd,
         "git_commit": pre_git_commit,
-        "inputs_dirty": pre_inputs_dirty,
+        "inputs_dirty": inputs_dirty,
         "data_branches": data_commits,
         "data_inputs": data_inputs,
         "data_mode": effective_data_mode if spec["data_branches"] else None,
@@ -1534,6 +1682,11 @@ def run(
             dst = out / "results" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(work / rel, dst)
+            copied = sha256_file(dst)
+            if copied != digest:
+                # The recorded digest always describes the copied bytes.
+                post_errors.append(f"result {rel!r} changed while it was being recorded")
+                digest = copied
             results.append(
                 {
                     "path": rel,

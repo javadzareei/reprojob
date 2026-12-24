@@ -34,8 +34,9 @@ Use Kaggle offload for machine-learning and data-science workloads that comply w
 
 - **Python 3.11.4 or newer** (standard library only at runtime — zero third-party runtime dependencies).
 - **`git` on `PATH`** (required for `reprojob fetch` and `reprojob kaggle build|submit`; used by `reprojob run` to record `git_commit` and `inputs_dirty`, falling back to `null` if unavailable).
-- **Operating systems**: tested in CI on Linux (Ubuntu) and macOS. Windows is meant to work through Python's `pathlib` and `shutil`, but it is not tested in CI yet. Two platform notes:
+- **Operating systems**: tested in CI on Linux (Ubuntu) and macOS. Windows is meant to work through Python's `pathlib` and `shutil`, but it is not tested in CI yet. Three platform notes:
   - `cpu_model` and `mem_total_mb` in `manifest.json` read Linux `/proc` files and are recorded as `null` on macOS/Windows.
+  - When a job exits, `reprojob run` stops what it left running before it records the results. On Linux this includes processes the job started in their own session (for example with `setsid`): such a process is stopped, and because files it was writing may be incomplete, the run ends with a `post_run_error`. On macOS only the job's own process group is stopped, and on Windows nothing is stopped after the job exits.
   - On Windows, if creating a directory symlink fails without Developer Mode or elevated privileges, `mount_data()` automatically falls back to hard-linking (or copying across devices); you can also pass `--data-mode copy`.
 - **Optional extras** (only needed for remote API commands):
   - `pip install "reprojob[kaggle]"` — for `reprojob kaggle submit|status|collect` and `reprojob publish kaggle` (requires a current `kaggle` SDK supporting `KAGGLE_API_TOKEN`).

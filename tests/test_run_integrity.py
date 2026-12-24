@@ -1,0 +1,180 @@
+"""A run records only what the job left behind once every process it started has stopped,
+and its commit and dirty state describe the bytes that were copied."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from reprojob import run as run_mod
+from tests._helpers import make_repo, toy_job
+from tests.test_run import _pid_is_alive
+
+SUBREAPER = run_mod._prctl_subreaper(None) is not None
+
+# A writer in its own session, with no pipes back to the job: killpg cannot reach it and
+# reprojob does not wait for it.
+ESCAPING_WRITER = (
+    "import subprocess, sys, time\n"
+    "code = ('import time\\n'\n"
+    '        \'f = open("out.bin", "wb")\\n\'\n'
+    "        'for i in range(50):\\n'\n"
+    "        '    f.write(b\"x\" * 10000); f.flush(); time.sleep(0.1)\\n')\n"
+    "p = subprocess.Popen([sys.executable, '-c', code], start_new_session=True,\n"
+    "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+    "                     stderr=subprocess.DEVNULL)\n"
+    "open('writer.pid', 'w').write(str(p.pid))\n"
+    "time.sleep(1)\n"
+)
+
+# A helper in its own session that has finished before the job exits.
+FINISHED_HELPER = (
+    "import subprocess, sys, time\n"
+    "subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True,\n"
+    "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
+    "                 stderr=subprocess.DEVNULL)\n"
+    "time.sleep(1)\n"
+)
+
+
+class _TmpCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+
+@unittest.skipUnless(SUBREAPER, "needs the Linux child subreaper (prctl)")
+class EscapedProcessTests(_TmpCase):
+    def test_a_writer_in_its_own_session_is_stopped_and_the_run_fails(self) -> None:
+        job = toy_job(command=["{python}", "-c", ESCAPING_WRITER])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"bg": job})
+        out = self.tmp / "out"
+        pid = 0
+        try:
+            with self.assertRaisesRegex(run_mod.JobError, "outside its process group"):
+                run_mod.run("bg", root, out, keep_work=True)
+            pid = int((out / "work/toy/sub/writer.pid").read_text())
+            self.assertFalse(_pid_is_alive(pid), "the writer is still running")
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("1 process(es)", manifest["post_run_error"])
+            size = (out / "work/toy/sub/out.bin").stat().st_size
+            time.sleep(0.5)
+            self.assertEqual((out / "work/toy/sub/out.bin").stat().st_size, size)
+        finally:
+            if pid:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_helper_that_already_finished_is_not_an_error(self) -> None:
+        job = toy_job(command=["{python}", "-c", FINISHED_HELPER])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"done": job})
+        out = self.tmp / "out"
+        self.assertEqual(run_mod.run("done", root, out), 0)
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIsNone(manifest["post_run_error"])
+
+    def test_the_subreaper_flag_is_switched_off_again(self) -> None:
+        job = toy_job()
+        root = make_repo(self.tmp, {"toy": job})
+        run_mod.run("toy", root, self.tmp / "out")
+        self.assertIs(run_mod._prctl_subreaper(None), False)
+
+
+class ChildListTests(_TmpCase):
+    def test_reads_parent_group_and_state_from_stat(self) -> None:
+        proc = self.tmp / "proc"
+        for pid, stat in (
+            ("10", "10 (a b) c) S 1 10 10"),
+            ("11", "11 (x) Z 1 7 7"),
+            ("12", "12 (y) S 2 12 12"),
+            ("self", "ignored"),
+        ):
+            (proc / pid).mkdir(parents=True)
+            (proc / pid / "stat").write_text(stat + " 0 0\n")
+        (proc / "13").mkdir()
+        self.assertEqual(run_mod._children(1, proc), {10: (10, False), 11: (7, True)})
+
+
+class CommitCheckTests(_TmpCase):
+    def test_a_change_during_the_copy_marks_the_inputs_dirty(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        real = run_mod.copy_inputs
+
+        def changed_during_copy(src: Path, paths: list[str], work: Path) -> None:
+            (src / "toy/sub/input.txt").write_text("changed after the git check\n")
+            real(src, paths, work)
+
+        with mock.patch.object(run_mod, "copy_inputs", changed_during_copy):
+            run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], True)
+
+    def test_a_change_undone_after_the_copy_still_counts(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        real = run_mod.copy_inputs
+        target = root / "toy/sub/input.txt"
+        original = target.read_bytes()
+
+        def changed_then_restored(src: Path, paths: list[str], work: Path) -> None:
+            target.write_text("changed for a moment\n")
+            real(src, paths, work)
+            target.write_bytes(original)
+
+        with mock.patch.object(run_mod, "copy_inputs", changed_then_restored):
+            run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], True)
+
+    def test_an_untouched_clean_checkout_stays_clean(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        (root / "toy/sub/__pycache__").mkdir()
+        (root / "toy/sub/__pycache__/x.pyc").write_bytes(b"ignored")
+        (root / ".gitignore").write_text("__pycache__/\n")
+        from tests._helpers import git
+
+        git(root, "add", ".gitignore")
+        git(root, "commit", "-q", "-m", "ignore caches")
+        run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+
+class ResultDigestTests(_TmpCase):
+    def test_the_digest_is_of_the_copied_bytes(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        out = self.tmp / "out"
+        real = shutil.copy2
+
+        def drifting_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> object:
+            result = real(src, dst)
+            if Path(dst).name == "made.txt" and "results" in Path(dst).parts:
+                Path(dst).write_text("changed while copying\n")
+            return result
+
+        with (
+            mock.patch.object(run_mod.shutil, "copy2", drifting_copy),
+            self.assertRaisesRegex(run_mod.JobError, "changed while it was being recorded"),
+        ):
+            run_mod.run("toy", root, out)
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        made = next(r for r in manifest["results"] if r["path"].endswith("made.txt"))
+        self.assertEqual(made["sha256"], hashlib.sha256(b"changed while copying\n").hexdigest())
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())
