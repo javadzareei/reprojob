@@ -15,6 +15,7 @@ from typing import Any
 
 from reprojob import run as run_mod
 from reprojob.config import LockConfig
+from reprojob.verify import unenforced_problems
 from tests._helpers import make_repo, toy_job
 
 INSTALLED = importlib.metadata.version("reprojob")
@@ -65,6 +66,84 @@ class StrictRunTest(unittest.TestCase):
             self.assertEqual(code, 0, job)
             self.assertFalse(m["strict"])
             self.assertIsNone(m["strict_lock_problems"])
+
+    def _shim_job(self, files: dict[str, str], **overrides: Any) -> None:
+        """Commit a job whose PYTHONPATH holds ``files``."""
+        shim = self.root / "toy" / "sub" / "shim"
+        for name, text in files.items():
+            (shim / name).parent.mkdir(parents=True, exist_ok=True)
+            (shim / name).write_text(text, encoding="utf-8")
+        job = toy_job(env={"PYTHONPATH": "shim"}, lock=_lock(), **overrides)
+        (self.root / "jobs" / "shim.json").write_text(json.dumps(job), encoding="utf-8")
+
+    def test_a_module_on_the_jobs_path_cannot_change_the_recorded_python(self) -> None:
+        fake = (
+            "def python_version():\n    return '9.9.9'\n"
+            "def python_implementation():\n    return 'FAKE'\n"
+        )
+        self._shim_job({"platform.py": fake})
+        code, m, _ = self._run("shim")
+        env = m["environment"]
+        self.assertEqual(code, 0)
+        self.assertEqual(env["python"], platform.python_version())
+        self.assertEqual(env["implementation"], platform.python_implementation())
+        self.assertEqual(env["python_seen_by_job"], {"python": "9.9.9", "implementation": "FAKE"})
+        self.assertEqual(env["packages"], {"reprojob": INSTALLED})
+        self.assertTrue(env["matches_lock"])
+        code, m, out = self._run("shim", strict=True)
+        self.assertEqual((code, m["strict_lock_problems"]), (4, ["interpreter_mismatch"]))
+        self.assertIn("interpreter_mismatch", out)
+
+    def test_a_shim_cannot_pass_a_lock_for_another_python(self) -> None:
+        self._shim_job({"platform.py": "python_version = lambda: '9.99.1'\n"
+                                       "python_implementation = lambda: 'CPython'\n"})
+        path = self.root / "jobs" / "shim.json"
+        job = json.loads(path.read_text(encoding="utf-8"))
+        job["lock"]["python_prefix"] = "9.99."
+        path.write_text(json.dumps(job), encoding="utf-8")
+        _, m, _ = self._run("shim")
+        self.assertFalse(m["environment"]["matches_lock"])
+
+    def test_modules_the_probe_uses_come_from_the_standard_library(self) -> None:
+        poison = "raise RuntimeError('loaded from the path of the job')\n"
+        names = ["json/__init__.py", "importlib/__init__.py", "email/__init__.py", "csv.py", "zipfile.py"]
+        self._shim_job(dict.fromkeys(names, poison))
+        code, m, _ = self._run("shim", strict=True)
+        env = m["environment"]
+        self.assertEqual(env["python"], platform.python_version())
+        self.assertEqual(env["packages"], {"reprojob": INSTALLED})
+        self.assertNotIn("package:reprojob", m["strict_lock_problems"])
+
+    def test_startup_code_on_the_jobs_path_cannot_change_the_recorded_python(self) -> None:
+        self._shim_job({"sitecustomize.py": "import platform\n"
+                                            "platform.python_version = lambda: '9.9.9'\n"
+                                            "import sys\nsys.version_info = (9, 9, 9)\n"})
+        _, m, _ = self._run("shim")
+        self.assertEqual(m["environment"]["python"], platform.python_version())
+
+    def test_a_module_that_breaks_is_reported_and_the_python_is_still_recorded(self) -> None:
+        for text in ("", "import os\nos._exit(0)\n", "raise SystemExit\n", "print('noise')\n"):
+            with self.subTest(text=text):
+                self._shim_job({"platform.py": text})
+                code, m, _ = self._run("shim", strict=True)
+                self.assertEqual(code, 4)
+                self.assertIn("interpreter_mismatch", m["strict_lock_problems"])
+                self.assertEqual(m["environment"]["python"], platform.python_version())
+                self.assertEqual(
+                    m["environment"]["python_seen_by_job"], {"python": None, "implementation": None}
+                )
+
+    def test_verify_warns_when_the_job_saw_another_python(self) -> None:
+        self._shim_job({"platform.py": "python_version = python_implementation = lambda: 'X'\n"})
+        _, m, _ = self._run("shim")
+        self.assertEqual(
+            unenforced_problems(m, m["environment"]),
+            ["the runtime environment made the job see another Python than the interpreter it ran on"],
+        )
+
+    def test_nothing_is_reported_without_a_shim(self) -> None:
+        _, m, _ = self._run("matches")
+        self.assertIsNone(m["environment"]["python_seen_by_job"])
 
     def test_a_matching_lock_passes(self) -> None:
         code, m, out = self._run("matches", strict=True)
