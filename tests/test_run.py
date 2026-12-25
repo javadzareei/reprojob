@@ -1259,10 +1259,11 @@ class RegressionFixesTest(unittest.TestCase):
             out: Path,
             timeout: float,
             max_log_bytes: int,
+            report: dict | None = None,
             *,
             timeout_grace_seconds: float = run_mod.DEFAULT_TIMEOUT_GRACE_SECONDS,
         ) -> tuple[int, bool, bool, str | None, str | None]:
-            del cmd, cwd, env, timeout, max_log_bytes
+            del cmd, cwd, env, timeout, max_log_bytes, report
             seen.append(timeout_grace_seconds)
             (out / "stdout.txt").write_text("", encoding="utf-8")
             (out / "stderr.txt").write_text("", encoding="utf-8")
