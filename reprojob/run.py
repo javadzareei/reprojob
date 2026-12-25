@@ -52,6 +52,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -957,68 +958,51 @@ def git_dirty(root: Path, paths: list[str]) -> bool | None:
 def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -> bool | None:
     """Return whether the copied inputs in ``work`` hold the bytes of ``paths`` at ``commit``.
 
-    Each file that ``commit`` tracks under ``paths`` is hashed from the copy and compared
-    with its blob in the commit's tree, so neither the checkout nor index flags such as
-    ``assume-unchanged`` or ``skip-worktree`` can hide a change made while the inputs were
-    being copied. Files the commit does not track are not compared. ``None`` means Git could
-    not tell.
+    The copy is compared with a fresh index read from the commit, so neither the checkout
+    nor index flags such as ``assume-unchanged`` or ``skip-worktree`` can hide a change made
+    while the inputs were being copied. ``root`` may be a folder inside its repository: the
+    index is read from the commit's tree at that folder. Attributes come from the copy and,
+    for files it lacks, from that tree (a ``.gitattributes`` above ``root`` is not read).
+    Files the commit does not track, and the folders ``copy_inputs`` leaves out, are not
+    compared. ``None`` means Git could not tell.
     """
     env = {**git_env(), "GIT_OPTIONAL_LOCKS": "0"}
-    try:
-        git_dir = subprocess.run(
-            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", "--absolute-git-dir"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-            env=env,
-        )
-        tree = subprocess.run(
-            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "ls-tree", "-r", "-z", "--full-tree"]
-            + [commit, "--", *paths],
-            capture_output=True,
-            timeout=120,
-            check=False,
-            env=env,
-        )
-        if git_dir.returncode != 0 or tree.returncode != 0:
-            return None
-        expected: dict[bytes, str] = {}
-        for entry in tree.stdout.split(b"\0"):
-            if not entry:
-                continue
-            meta, _, name = entry.partition(b"\t")
-            mode, kind, oid = meta.split()
-            # Links are refused by copy_inputs, and submodules are not copied.
-            if kind == b"blob" and mode != b"120000":
-                expected[name] = oid.decode("ascii")
-        if not expected:
-            return True
-        names = sorted(expected)
-        work_abs = work.resolve()
-        for name in names:
-            if b"\n" in name:
-                return None  # hash-object --stdin-paths reads one path per line
-            copied = work_abs / os.fsdecode(name)
-            if copied.is_symlink() or not copied.is_file():
-                return False
-        # Hash the copy as Git would store it (same attributes and filters), in one call.
-        hashed = subprocess.run(
-            ["git", *GIT_SAFE_OPTIONS, "--git-dir", git_dir.stdout.strip()]
-            + ["--work-tree", str(work_abs), "hash-object", "--stdin-paths"],
-            input=b"".join(n + b"\n" for n in names),
-            cwd=work_abs,
+
+    def git(
+        *args: str, cwd: Path | None = None, index: str | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        run_env = env if index is None else {**env, "GIT_INDEX_FILE": index}
+        return subprocess.run(
+            ["git", *GIT_SAFE_OPTIONS, *args],
             capture_output=True,
             timeout=600,
             check=False,
-            env=env,
+            env=run_env,
+            cwd=cwd,
         )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+
+    try:
+        info = git("-C", str(root), "rev-parse", "--absolute-git-dir", "--show-prefix")
+        if info.returncode != 0:
+            return None
+        lines = info.stdout.decode("utf-8", "surrogateescape").split("\n")
+        git_dir, prefix = lines[0], (lines[1] if len(lines) > 1 else "").rstrip("/")
+        tree = f"{commit}:{prefix}" if prefix else commit
+        work_abs = work.resolve()
+        base = ("--git-dir", git_dir, "--work-tree", str(work_abs))
+        with tempfile.TemporaryDirectory(prefix="reprojob-index-") as tmp:
+            index = str(Path(tmp) / "index")
+            if git(*base, "read-tree", tree, index=index).returncode != 0:
+                return None
+            # Fills in the stat data, hashing each copied file as Git would store it.
+            git(*base, "update-index", "-q", "--refresh", cwd=work_abs, index=index)
+            skipped = [f":(exclude,glob)**/{d}/**" for d in sorted(SKIP_DIRS)]
+            diff = git(
+                *base, "diff-files", "--quiet", "--", *paths, *skipped, cwd=work_abs, index=index
+            )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
-    if hashed.returncode != 0:
-        return None
-    got = hashed.stdout.decode("ascii", "replace").split()
-    return got == [expected[n] for n in names]
+    return {0: True, 1: False}.get(diff.returncode)
 
 
 def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:
@@ -1469,37 +1453,118 @@ def _children(parent: int, proc: Path = Path("/proc")) -> dict[int, tuple[int, b
     return found
 
 
-def _reap_exited(known: Collection[int]) -> None:
-    """Reap this process's children outside ``known`` that have already exited (Linux)."""
-    for pid, (_pgid, exited) in _children(os.getpid()).items():
-        if exited and pid not in known:
-            with contextlib.suppress(OSError):
-                os.waitpid(pid, os.WNOHANG)
+RUN_MARK_VARIABLE = "REPROJOB_RUN_MARK"
+_SUBREAPER_LOCK = threading.Lock()
+_subreaper_users = 0
+_subreaper_turned_on = False
 
 
-def _stop_adopted(known: Collection[int], job_group: int) -> tuple[int, bool]:
-    """Kill and reap this process's children that are not in ``known``.
+def _subreaper_enter() -> bool:
+    """Start using the subreaper flag for one run; return whether this process adopts orphans.
 
-    With the subreaper flag set, these are the job's descendants whose parents have exited.
-    Returns how many of them were still running outside the job's process group, which
-    ``killpg`` cannot reach, and whether none were left at the end. A process that had
-    already exited by itself is only reaped.
+    Runs in several threads share the flag: the first turns it on if it was off, and the
+    last to leave turns it off again. A flag that was on before stays on.
     """
-    me = os.getpid()
-    outside: set[int] = set()
-    for _ in range(MAX_STOP_ROUNDS):
-        fresh = {pid: info for pid, info in _children(me).items() if pid not in known}
-        if not fresh:
-            return len(outside), True
-        for pid, (pgid, exited) in fresh.items():
-            if pgid != job_group and not exited:
-                outside.add(pid)
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
-        for pid in fresh:
-            with contextlib.suppress(OSError):
-                os.waitpid(pid, 0)
-    return len(outside), False
+    global _subreaper_users, _subreaper_turned_on
+    with _SUBREAPER_LOCK:
+        if _subreaper_users == 0:
+            was = _prctl_subreaper(None)
+            _subreaper_turned_on = was is False and _prctl_subreaper(True) is True
+            active = was is True or _subreaper_turned_on
+        else:
+            active = _prctl_subreaper(None) is True
+        if active:
+            _subreaper_users += 1
+        return active
+
+
+def _subreaper_leave() -> None:
+    """End one run's use of the subreaper flag."""
+    global _subreaper_users, _subreaper_turned_on
+    with _SUBREAPER_LOCK:
+        _subreaper_users -= 1
+        if _subreaper_users == 0 and _subreaper_turned_on:
+            _prctl_subreaper(False)
+            _subreaper_turned_on = False
+
+
+def _has_mark(pid: int, needle: bytes, proc: Path = Path("/proc")) -> bool:
+    """Whether process ``pid`` has ``needle`` (``NAME=value``) in its environment (Linux)."""
+    try:
+        data = (proc / str(pid) / "environ").read_bytes()
+    except OSError:
+        return False
+    return needle in data.split(b"\0")
+
+
+class _Adopter:
+    """Finds, reaps and stops the processes one run started, among this process's children.
+
+    A child counts as the run's when it is in the job's process group, or when it carried
+    the run's mark in its environment while it was alive. Other children, such as those of
+    another run in another thread or of the program that called ``run()``, are left alone.
+    A process that left the job's group, dropped the mark and exited before it was seen is
+    not reaped, because it cannot be told apart from those.
+    """
+
+    def __init__(self, known: Collection[int], job_pid: int, mark: str) -> None:
+        self.known = set(known) | {job_pid}
+        self.group = job_pid
+        self.needle = f"{RUN_MARK_VARIABLE}={mark}".encode()
+        self.ours: set[int] = set()
+
+    def _mine(self) -> dict[int, tuple[int, bool]]:
+        found = {}
+        for pid, (pgid, exited) in _children(os.getpid()).items():
+            if pid in self.known:
+                continue
+            if pid in self.ours or pgid == self.group or (not exited and _has_mark(pid, self.needle)):
+                self.ours.add(pid)
+                found[pid] = (pgid, exited)
+        return found
+
+    def reap(self) -> None:
+        """Reap the run's processes that have ended, so they leave the job's group."""
+        for pid, (_pgid, exited) in self._mine().items():
+            if exited:
+                with contextlib.suppress(OSError):
+                    os.waitpid(pid, os.WNOHANG)
+
+    def stop(self) -> tuple[int, bool]:
+        """Kill and reap the run's remaining processes.
+
+        Returns how many were still running outside the job's process group, which
+        ``killpg`` cannot reach, and whether none were left at the end.
+        """
+        outside: set[int] = set()
+        for _ in range(MAX_STOP_ROUNDS):
+            fresh = self._mine()
+            if not fresh:
+                return len(outside), True
+            for pid, (pgid, exited) in fresh.items():
+                if pgid != self.group and not exited:
+                    outside.add(pid)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            for pid in fresh:
+                with contextlib.suppress(OSError):
+                    os.waitpid(pid, 0)
+        return len(outside), False
+
+
+def _wait(proc: subprocess.Popen[bytes], timeout: float, adopter: _Adopter | None) -> int:
+    """Wait for ``proc`` like ``proc.wait(timeout)``, reaping the run's ended helpers meanwhile."""
+    if adopter is None:
+        return proc.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            return proc.wait(timeout=max(0.0, min(0.5, left)))
+        except subprocess.TimeoutExpired:
+            if left <= 0.5:
+                raise
+            adopter.reap()
 
 
 def _execute(
@@ -1532,14 +1597,16 @@ def _execute(
     report.update(escaped=0, unstopped=False, unchecked=False)
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
-    was_subreaper = _prctl_subreaper(None)
-    turned_on = was_subreaper is False and _prctl_subreaper(True) is True
-    adopting = was_subreaper is True or turned_on
+    adopting = _subreaper_enter()
     # On Linux the flag should always be available; if it is not, the run cannot show that
     # nothing it started is still running, so it says so instead of passing.
     report["unchecked"] = sys.platform.startswith("linux") and not adopting
-    known = set(_children(os.getpid())) if adopting else set()
+    adopter: _Adopter | None = None
     try:
+        known = set(_children(os.getpid())) if adopting else set()
+        mark = secrets.token_hex(16)
+        if adopting:
+            env = {**env, RUN_MARK_VARIABLE: mark}
         with _open_log(out / "stdout.txt") as so, _open_log(out / "stderr.txt") as se:
             try:
                 proc = subprocess.Popen(
@@ -1551,6 +1618,7 @@ def _execute(
                     start_new_session=(os.name == "posix"),
                 )
             except OSError as exc:
+                report["unchecked"] = False  # nothing ran, so nothing can be left running
                 _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
                 code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
                 return code, False, False, state["log_error"], launch_error_text(exc)
@@ -1561,9 +1629,14 @@ def _execute(
             ]
             for t in pumps:
                 t.start()
+            if adopting:
+                adopter = _Adopter(known, proc.pid, mark)
             stopped_leftovers = False
             try:
-                code = proc.wait(timeout=timeout)
+                code = _wait(proc, timeout, adopter)
+                if adopter is not None:
+                    # A helper that ended by itself is still a member of the group until reaped.
+                    adopter.reap()
                 if os.name == "posix":
                     # Stop processes the job left running so they cannot change
                     # the work tree while it is being snapshotted.
@@ -1574,11 +1647,10 @@ def _execute(
                     else:
                         stopped_leftovers = True
             except subprocess.TimeoutExpired:
-                reap = (lambda: _reap_exited(known | {proc.pid})) if adopting else None
-                _stop_timed_out(proc, timeout_grace_seconds, reap)
+                _stop_timed_out(proc, timeout_grace_seconds, adopter.reap if adopter else None)
                 timed_out, code = True, TIMEOUT_EXIT
-            if adopting:
-                escaped, all_stopped = _stop_adopted(known, proc.pid)
+            if adopter is not None:
+                escaped, all_stopped = adopter.stop()
                 report.update(escaped=escaped, unstopped=not all_stopped)
                 stopped_leftovers = stopped_leftovers or escaped > 0
             for t in pumps:
@@ -1592,9 +1664,9 @@ def _execute(
                 note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
                 _write_log(se, note.encode(), state)
     finally:
-        # Switched off however the run ends, unless it was already on before the run.
-        if turned_on:
-            _prctl_subreaper(False)
+        # Given back however the run ends; the flag goes off with the last run that uses it.
+        if adopting:
+            _subreaper_leave()
     return code, timed_out, state["truncated"], state["log_error"], None
 
 

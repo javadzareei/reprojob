@@ -235,6 +235,114 @@ class SubreaperResetTests(_TmpCase):
         self.assertIs(run_mod._prctl_subreaper(None), False)
 
 
+class ReviewRoundTwoTests(_TmpCase):
+    def _subfolder_repo(self) -> Path:
+        from tests._helpers import git
+
+        outer = self.tmp / "outer"
+        root = make_repo(outer, {"toy": toy_job()})
+        shutil.rmtree(root / ".git")
+        # A folder of the same name at the top must not be taken for the project's.
+        (outer / "toy").mkdir()
+        (outer / "toy" / "other.txt").write_text("not the project\n")
+        git(outer, "init", "-q")
+        git(outer, "add", "-A")
+        git(outer, "commit", "-q", "-m", "project in a subfolder")
+        return root
+
+    def test_a_project_in_a_subfolder_is_compared_with_its_own_tree(self) -> None:
+        root = self._subfolder_repo()
+        run_mod.run("toy", root, self.tmp / "clean")
+        clean = json.loads((self.tmp / "clean/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(clean["inputs_dirty"], False)
+
+        real = run_mod.copy_inputs
+        target = root / "toy/sub/input.txt"
+        original = target.read_bytes()
+
+        def changed_then_restored(src: Path, paths: list[str], work: Path) -> None:
+            target.write_text("changed for a moment\n")
+            real(src, paths, work)
+            target.write_bytes(original)
+
+        with mock.patch.object(run_mod, "copy_inputs", changed_then_restored):
+            run_mod.run("toy", root, self.tmp / "raced")
+        raced = json.loads((self.tmp / "raced/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(raced["inputs_dirty"], True)
+
+    def test_line_ending_attributes_outside_paths_keep_a_clean_checkout_clean(self) -> None:
+        from tests._helpers import git
+
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        (root / ".gitattributes").write_text("*.csv text eol=crlf\n")
+        (root / "toy/sub/table.csv").write_bytes(b"a,b\n1,2\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "csv with crlf on checkout")
+        (root / "toy/sub/table.csv").unlink()
+        git(root, "checkout", "--", "toy/sub/table.csv")
+        self.assertIn(b"\r\n", (root / "toy/sub/table.csv").read_bytes())
+        run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+    def test_tracked_files_in_skipped_folders_do_not_count(self) -> None:
+        from tests._helpers import git
+
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        (root / "toy/sub/__pycache__").mkdir()
+        (root / "toy/sub/__pycache__/cached.pyc").write_bytes(b"tracked by mistake")
+        git(root, "add", "-f", "toy/sub/__pycache__/cached.pyc")
+        git(root, "commit", "-q", "-m", "a tracked cache file")
+        run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+    @unittest.skipUnless(SUBREAPER, "needs the Linux child subreaper (prctl)")
+    def test_two_runs_in_two_threads_leave_each_other_alone(self) -> None:
+        import threading
+
+        jobs = {
+            "short": toy_job(command=["{python}", "-c", "import time; time.sleep(1)"]),
+            "long": toy_job(command=["{python}", "-c", "import time; time.sleep(3)"]),
+        }
+        for job in jobs.values():
+            del job["expect_stdout"]
+        root = make_repo(self.tmp, jobs)
+        results: dict[str, object] = {}
+
+        def go(name: str) -> None:
+            try:
+                results[name] = run_mod.run(name, root, self.tmp / f"out-{name}")
+            except run_mod.JobError as exc:
+                results[name] = exc
+
+        threads = [threading.Thread(target=go, args=(n,)) for n in ("long", "short")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(results, {"long": 0, "short": 0})
+        self.assertIs(run_mod._prctl_subreaper(None), False)
+
+    @unittest.skipUnless(SUBREAPER, "needs the Linux child subreaper (prctl)")
+    def test_a_helper_that_ended_by_itself_is_not_reported_as_stopped(self) -> None:
+        job = toy_job(command=["sh", "-c", "(sleep 0.1 &) ; sleep 1; echo done"])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"helper": job})
+        out = self.tmp / "out"
+        self.assertEqual(run_mod.run("helper", root, out), 0)
+        self.assertNotIn("stopped processes", (out / "stderr.txt").read_text(encoding="utf-8"))
+
+    def test_a_job_that_never_started_is_not_unchecked(self) -> None:
+        out = self.tmp / "out"
+        out.mkdir()
+        report: dict[str, object] = {}
+        with mock.patch.object(run_mod, "_prctl_subreaper", return_value=None):
+            result = run_mod._execute([str(self.tmp / "no-such-program")], self.tmp, {}, out, 5, 100, report)
+        self.assertIsNotNone(result[4])
+        self.assertIs(report["unchecked"], False)
+
+
 class ResultDigestTests(_TmpCase):
     def test_the_digest_is_of_the_copied_bytes(self) -> None:
         root = make_repo(self.tmp, {"toy": toy_job()})
