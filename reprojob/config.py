@@ -13,6 +13,7 @@ Configuration is resolved in the following order when ``config_path`` is not giv
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -27,6 +28,7 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback inside Kaggle ima
 
 BUNDLE_INFO = "BUNDLE_INFO.json"
 DEFAULT_JOBS_DIR = "jobs"
+DEFAULT_TIMEOUT_GRACE_SECONDS = 5.0
 DEFAULT_DATA_DIR = "data-in"
 DEFAULT_REF_PREFIX = "refs/reprojob-data"
 DEFAULT_DATA_MODE = "symlink"
@@ -121,6 +123,7 @@ class ReprojobConfig:
     """Top-level reprojob project configuration."""
 
     jobs_dir: str = DEFAULT_JOBS_DIR
+    timeout_grace_seconds: float = DEFAULT_TIMEOUT_GRACE_SECONDS
     lock: LockConfig = field(default_factory=LockConfig)
     data: DataConfig = field(default_factory=DataConfig)
     kaggle: KaggleConfig = field(default_factory=KaggleConfig)
@@ -167,6 +170,18 @@ def _as_bool(value: Any, what: str) -> bool:
     return value
 
 
+def validate_timeout_grace(value: object, what: str) -> float:
+    """Validate a timeout grace period in seconds (0 to 3600)."""
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not 0 <= value <= 3600
+        or not math.isfinite(value)
+    ):
+        raise ConfigError(f"{what} must be a number between 0 and 3600")
+    return float(value)
+
+
 def _check_unknown(mapping: dict[str, Any], known: set[str], section: str) -> None:
     unknown = set(mapping) - known
     if unknown:
@@ -205,9 +220,18 @@ def config_from_dict(raw: dict[str, Any]) -> ReprojobConfig:
     """Parse and validate a :class:`ReprojobConfig` from a plain dictionary."""
     if not isinstance(raw, dict):
         raise ConfigError("configuration root must be a table/object")
-    _check_unknown(raw, {"jobs_dir", "lock", "data", "kaggle", "publish"}, "reprojob")
+    _check_unknown(
+        raw,
+        {"jobs_dir", "timeout_grace_seconds", "lock", "data", "kaggle", "publish"},
+        "reprojob",
+    )
 
     jobs_dir = validate_relpath(raw.get("jobs_dir", DEFAULT_JOBS_DIR), "jobs_dir")
+    timeout_grace_seconds = (
+        validate_timeout_grace(raw["timeout_grace_seconds"], "timeout_grace_seconds")
+        if "timeout_grace_seconds" in raw
+        else DEFAULT_TIMEOUT_GRACE_SECONDS
+    )
 
     lock_cfg = lock_config_from_dict(raw["lock"]) if "lock" in raw else LockConfig()
 
@@ -338,6 +362,7 @@ def config_from_dict(raw: dict[str, Any]) -> ReprojobConfig:
 
     return ReprojobConfig(
         jobs_dir=jobs_dir,
+        timeout_grace_seconds=timeout_grace_seconds,
         lock=lock_cfg,
         data=data_cfg,
         kaggle=kaggle_cfg,

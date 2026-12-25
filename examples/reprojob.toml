@@ -2,6 +2,8 @@
 # Place reprojob.toml at the root of your repository (or under [tool.reprojob] in pyproject.toml).
 
 jobs_dir = "jobs"
+# Seconds to wait after SIGTERM before SIGKILL when a job times out on POSIX (0..3600).
+# timeout_grace_seconds = 5.0
 
 [lock]
 # Optional hash-pinned lockfile and exact-check environment constraints.

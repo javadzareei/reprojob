@@ -124,7 +124,7 @@ Run `reprojob --version` to print the installed version, or `reprojob <subcomman
 | Command | Flags | Purpose |
 |---|---|---|
 | `reprojob --version` | — | Print the installed `reprojob` version and exit |
-| `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}`, `--strict` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`); with `--strict` a run that cannot show it matched `[lock]` exits `4` |
+| `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}`, `--timeout-grace-seconds SEC`, `--strict` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`); with `--strict` a run that cannot show it matched `[lock]` exits `4` |
 | `reprojob verify DIR` | `--json`, `--strict` | Verify a local run directory against its `manifest.json` (`results/`, `stdout.txt`, `stderr.txt`, and `inputs` listing) |
 | `reprojob attest DIR` | `--include-host-env`, `--strict`, `--json` | Verify a run directory and write deterministic `attestation.intoto.json` and `attestation.predicate.json` files |
 | `reprojob diff MANIFEST_A MANIFEST_B` | `--json` | Compare what two manifests recorded (exits `0` if results and stdout match, `1` if they differ); it does not read the result files, so run `reprojob verify` on both first |
@@ -145,6 +145,7 @@ When `--config` is not passed, `reprojob` loads configuration in order: `BUNDLE_
 See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - `jobs_dir`: directory containing `<job>.json` specs (default: `jobs`).
+- `timeout_grace_seconds`: seconds to wait on POSIX after sending `SIGTERM` on timeout before sending `SIGKILL` (default: `5.0`, `0`–`3600`). Can also be overridden per job in `<job>.json` or per run via `--timeout-grace-seconds`.
 - `[lock]`: optional `file`, `python_prefix` (e.g. `"3.12."`), `implementation` (default: `"CPython"`), and `packages` list checked for exact-match enforcement.
   - **Lockfile format**: `[lock].file` must exist on disk when configured (missing lockfiles exit `2`) and parses plain `requirements.lock` / `requirements.txt` lines starting with `<package>==<version>` or `<package>[extras]==<version>` (normalizing names per PEP 503; blank lines, `#` comments, and `--hash=...` continuation lines are ignored). Every package listed in `lock.packages` must have an exact pin in the lockfile to satisfy `matches_lock`; with no `lock.packages`, every pinned package is checked. `lock.packages` without `lock.file` is a config error. `uv.lock`, `poetry.lock`, and PEP 508 environment-marker evaluation are not parsed yet.
 - `[data]`:
@@ -171,6 +172,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - **Job name**: must match `^[a-z0-9][a-z0-9-]{0,40}$`.
 - **`timeout_minutes`**: integer from `1` to `720` (12 hours).
+- **`timeout_grace_seconds`**: optional float/int from `0` to `3600` (default `5.0` from config); on timeout on POSIX, `reprojob` sends `SIGTERM` to the job's process group, waits up to this grace period so the job can flush output, and then sends `SIGKILL`. On Kaggle, set `kaggle.timeout_minutes` higher than `timeout_minutes` plus the grace period so Kaggle does not stop the kernel during the grace period.
 - **`workdir`**: must name a safe relative **directory** inside one of `paths` (not a regular file) and **cannot** be `.` (because `safe_relpath` rejects `.`). If a tool expects to run at the repository root, set `workdir` to a subfolder inside `paths` and change directory to `..`, as shown in [`examples/jobs/unit-tests.json`](examples/jobs/unit-tests.json).
 - **`results_exclude`**: uses Python's `fnmatch.fnmatch` against relative POSIX output paths (so `*` matches across `/` path separators and case sensitivity follows the host OS). Any path declared in `expect_sha256` cannot also match a pattern in `results_exclude` (conflicting specs are rejected with exit `2`).
 - **Kaggle kernel slug and title**: `<slug_prefix>-<job>` (and the generated kernel title) must be `5` to `50` characters.
@@ -214,7 +216,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 | `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`); with `--strict` on `verify`, `attest`, or `kaggle collect/verify`, also when the lock did not match or exact checks differed without being enforced |
 | `4` | With `reprojob run --strict`: the job exited `0`, but no `lock.file` is configured, `command[0]` is not a Python, the interpreter could not be probed, or the Python prefix, the implementation or a checked package version differs from the lock. `strict_lock_problems` in `manifest.json` lists what differed. The job's own failure, a timeout and `2` come first |
 | `75` | Kaggle kernel is still queued or running (`EX_TEMPFAIL` — run `reprojob kaggle collect` again later) |
-| `124` | Job exceeded `timeout_minutes` (kills the job's process group on POSIX). A job can return `124` itself; `timed_out: true` in `manifest.json` marks a real timeout |
+| `124` | Job exceeded `timeout_minutes` (on POSIX, sends `SIGTERM` to the job's process group and waits `timeout_grace_seconds` before `SIGKILL`). A job can return `124` itself; `timed_out: true` in `manifest.json` marks a real timeout |
 | `126` | `command[0]` was found but could not be started: no execute permission, not a valid executable (`Exec format error`), or any other reason the system gives except "not found". `launch_error` in `manifest.json` gives the reason; `verify` and `attest` then exit `2`, and `kaggle collect/verify` exit `126` with the reason (`2` if a downloaded manifest says `0`) |
 | `127` | `command[0]` was not found, or the interpreter that its first line names was not found; `launch_error` in `manifest.json` says so, and the commands that read the run treat it as for `126` |
 | *other* | The compute job's own non-zero exit code; a job killed by signal N exits `128 + N` (for example `137` for `SIGKILL`) and `manifest.json` records N in `signal`. A job that returns `126` or `127` itself has `launch_error: null` |

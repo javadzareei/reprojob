@@ -25,6 +25,7 @@ class ConfigTest(unittest.TestCase):
     def test_defaults_without_config_file(self) -> None:
         cfg = config.load_config(self.root)
         self.assertEqual(cfg.jobs_dir, "jobs")
+        self.assertEqual(cfg.timeout_grace_seconds, 5.0)
         self.assertEqual(cfg.data.dir, "data-in")
         self.assertEqual(cfg.data.mode, "symlink")
         self.assertEqual(cfg.data.allowed_branches, ())
@@ -109,6 +110,22 @@ class ConfigTest(unittest.TestCase):
         bad_mode.write_text('[data]\nmode = "ftp"\n', encoding="utf-8")
         with self.assertRaises(config.ConfigError):
             config.load_config(self.root, bad_mode)
+
+    def test_timeout_grace_seconds_roundtrip_and_validation(self) -> None:
+        custom = self.root / "grace.toml"
+        custom.write_text("timeout_grace_seconds = 12.5\n", encoding="utf-8")
+        cfg = config.load_config(self.root, custom)
+        self.assertEqual(cfg.timeout_grace_seconds, 12.5)
+        roundtrip = config.config_from_dict(config.config_to_dict(cfg))
+        self.assertEqual(roundtrip.timeout_grace_seconds, 12.5)
+
+        zero_cfg = config.config_from_dict({"timeout_grace_seconds": 0})
+        self.assertEqual(zero_cfg.timeout_grace_seconds, 0.0)
+        self.assertIs(type(zero_cfg.timeout_grace_seconds), float)
+
+        for bad in (-1, True, "5", 3601, float("nan"), float("inf"), 10**400, -(10**400)):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.config_from_dict({"timeout_grace_seconds": bad})
 
     def test_unsafe_paths_and_remote_rejected_in_config(self) -> None:
         """Unsafe data.dir, remote, and publish paths fail."""
