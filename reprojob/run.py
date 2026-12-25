@@ -60,12 +60,13 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 from reprojob.config import (
     BUNDLE_INFO,
+    DEFAULT_TIMEOUT_GRACE_SECONDS,
     VALID_DATA_MODES,
     ConfigError,
     LockConfig,
@@ -74,6 +75,7 @@ from reprojob.config import (
     load_config,
     lock_config_from_dict,
     validate_relpath,
+    validate_timeout_grace,
 )
 
 JOB_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
@@ -161,6 +163,7 @@ KNOWN_JOB_KEYS = {
     "workdir",
     "command",
     "timeout_minutes",
+    "timeout_grace_seconds",
     "env",
     "pass_env",
     "kaggle",
@@ -332,6 +335,14 @@ def parse_job_bytes(
     timeout = spec.get("timeout_minutes")
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 720:
         raise JobError(f"{source}: timeout_minutes must be an integer from 1 to 720")
+
+    if "timeout_grace_seconds" in spec:
+        try:
+            spec["timeout_grace_seconds"] = validate_timeout_grace(
+                spec["timeout_grace_seconds"], f"{source}: timeout_grace_seconds"
+            )
+        except ConfigError as exc:
+            raise JobError(str(exc)) from exc
 
     env = spec.get("env", {})
     if not isinstance(env, dict) or not all(
@@ -1352,6 +1363,55 @@ def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any]) -> 
         pass
 
 
+def _group_exists(pgid: int) -> bool:
+    """Whether a process group still has a member that can be signalled."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Send ``sig`` to ``proc``'s process group on POSIX, falling back to ``proc`` itself."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+
+
+def _stop_timed_out(
+    proc: subprocess.Popen[bytes], grace_seconds: float, reap: Callable[[], None] | None = None
+) -> None:
+    """Stop a timed-out job, waiting up to ``grace_seconds`` after SIGTERM before SIGKILL.
+
+    ``reap`` collects processes handed to this one that have exited: as a subreaper, it keeps
+    them as zombies, and a zombie still counts as a member of the job's process group.
+    """
+    if os.name == "posix":
+        if grace_seconds > 0:
+            deadline = time.monotonic() + grace_seconds
+            _signal_process_group(proc, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=grace_seconds)
+            # A shell or wrapper ends at once on SIGTERM; the program it started may still be saving.
+            while time.monotonic() < deadline:
+                if reap is not None:
+                    reap()
+                if not _group_exists(proc.pid):
+                    break
+                time.sleep(0.05)
+        _signal_process_group(proc, signal.SIGKILL)
+    else:
+        proc.kill()
+    proc.wait()
+
+
 def launch_error_text(exc: OSError) -> str:
     """Say why a command could not be started, without the paths that ``str(exc)`` names."""
     reason = exc.strerror or type(exc).__name__
@@ -1409,6 +1469,14 @@ def _children(parent: int, proc: Path = Path("/proc")) -> dict[int, tuple[int, b
     return found
 
 
+def _reap_exited(known: Collection[int]) -> None:
+    """Reap this process's children outside ``known`` that have already exited (Linux)."""
+    for pid, (_pgid, exited) in _children(os.getpid()).items():
+        if exited and pid not in known:
+            with contextlib.suppress(OSError):
+                os.waitpid(pid, os.WNOHANG)
+
+
 def _stop_adopted(known: Collection[int], job_group: int) -> tuple[int, bool]:
     """Kill and reap this process's children that are not in ``known``.
 
@@ -1442,6 +1510,8 @@ def _execute(
     timeout: float,
     max_log_bytes: int,
     report: dict[str, Any] | None = None,
+    *,
+    timeout_grace_seconds: float = DEFAULT_TIMEOUT_GRACE_SECONDS,
 ) -> tuple[int, bool, bool, str | None, str | None]:
     """Run ``cmd`` with output captured to ``out``.
 
@@ -1504,16 +1574,8 @@ def _execute(
                     else:
                         stopped_leftovers = True
             except subprocess.TimeoutExpired:
-                if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        proc.kill()
-                else:
-                    proc.kill()
-                proc.wait()
+                reap = (lambda: _reap_exited(known | {proc.pid})) if adopting else None
+                _stop_timed_out(proc, timeout_grace_seconds, reap)
                 timed_out, code = True, TIMEOUT_EXIT
             if adopting:
                 escaped, all_stopped = _stop_adopted(known, proc.pid)
@@ -1543,6 +1605,7 @@ def run(
     *,
     keep_work: bool = False,
     timeout_seconds: float | None = None,
+    timeout_grace_seconds: float | None = None,
     config: ReprojobConfig | None = None,
     jobs_dir: Path | None = None,
     data_mode: str | None = None,
@@ -1551,16 +1614,27 @@ def run(
 ) -> int:
     """Execute job ``name`` from ``root``, writing results and ``manifest.json`` to ``out``.
 
-    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests). ``stdout.txt`` and
-    ``stderr.txt`` each keep at most ``max_log_bytes`` bytes. With ``strict``, a job that exited
-    0 ends with ``STRICT_LOCK_EXIT`` when no lock file is configured or the runtime differs from
-    it; the job's own failure, a timeout and an error after the run keep their codes.
+    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests).
+    ``timeout_grace_seconds`` overrides how long to wait after ``SIGTERM`` before sending
+    ``SIGKILL`` on timeout (POSIX). ``stdout.txt`` and ``stderr.txt`` each keep at most
+    ``max_log_bytes`` bytes. With ``strict``, a job that exited 0 ends with
+    ``STRICT_LOCK_EXIT`` when no lock file is configured or the runtime differs from it; the
+    job's own failure, a timeout and an error after the run keep their codes.
     """
     if timeout_seconds is not None and timeout_seconds < 0:
         raise JobError("timeout_seconds must be non-negative")
     cfg = config or load_config(root)
     directory = resolve_jobs_dir(root, cfg, jobs_dir)
     spec, raw = load_job(name, directory, config=cfg)
+    raw_grace = (
+        timeout_grace_seconds
+        if timeout_grace_seconds is not None
+        else spec.get("timeout_grace_seconds", cfg.timeout_grace_seconds)
+    )
+    try:
+        effective_grace = validate_timeout_grace(raw_grace, "timeout_grace_seconds")
+    except ConfigError as exc:
+        raise JobError(str(exc)) from exc
     lock_cfg = resolve_lock_config(spec, cfg)
     if lock_cfg.file is not None:
         lock_pins(root, lock_cfg.file)
@@ -1642,7 +1716,8 @@ def run(
             out,
             timeout_seconds if timeout_seconds is not None else spec["timeout_minutes"] * 60,
             max_log_bytes,
-            stop_report,
+            report=stop_report,
+            timeout_grace_seconds=effective_grace,
         )
         wall = round(time.monotonic() - t0, 3)
         # Popen reports a job killed by signal N as -N. Record 128 + N, the status a shell
@@ -1755,12 +1830,17 @@ def run(
         env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
         enforce = env_info["matches_lock"] is not False
         stdout_ok: bool | None = None
+        stdout_line_endings_differ = False
         if expected_stdout_bytes is not None:
-            stdout_ok = (
-                not truncated
-                and log_error is None
-                and (out / "stdout.txt").read_bytes() == expected_stdout_bytes
-            )
+            stdout_ok = False
+            if not truncated and log_error is None:
+                stdout_bytes = (out / "stdout.txt").read_bytes()
+                stdout_ok = stdout_bytes == expected_stdout_bytes
+                if not stdout_ok:
+                    stdout_line_endings_differ = stdout_bytes.replace(
+                        b"\r\n", b"\n"
+                    ) == expected_stdout_bytes.replace(b"\r\n", b"\n")
+                del stdout_bytes
         sums = {}
         for rel, h in sorted(spec["expect_sha256"].items()):
             got = after.get(rel)
@@ -1824,6 +1904,8 @@ def run(
         note = f" (strict lock check failed: {', '.join(manifest['strict_lock_problems'])})"
     elif code == MISMATCH_EXIT:
         note = " (output differs from expect_stdout or expect_sha256)"
+        if stdout_line_endings_differ and all(check["ok"] for check in sums.values()):
+            note = " (stdout differs from expect_stdout only in CRLF/LF line endings)"
     elif exact_ok:
         note = ""
     else:
@@ -1871,6 +1953,11 @@ def main(argv: list[str] | None = None) -> int:
         help="how to expose fetched data branches (default from config: symlink)",
     )
     ap.add_argument(
+        "--timeout-grace-seconds",
+        type=float,
+        help="seconds to wait after SIGTERM before sending SIGKILL on timeout (POSIX)",
+    )
+    ap.add_argument(
         "--strict",
         action="store_true",
         help=f"exit {STRICT_LOCK_EXIT} when the job exited 0 but no lock file is configured, or the "
@@ -1909,6 +1996,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 out,
                 keep_work=args.keep_work,
+                timeout_grace_seconds=args.timeout_grace_seconds,
                 config=cfg,
                 jobs_dir=args.jobs_dir,
                 data_mode=args.data_mode,
