@@ -88,6 +88,33 @@ class EscapedProcessTests(_TmpCase):
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         self.assertIsNone(manifest["post_run_error"])
 
+    def test_an_existing_subreaper_flag_is_kept_and_still_used(self) -> None:
+        job = toy_job(command=["{python}", "-c", ESCAPING_WRITER])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"bg": job})
+        out = self.tmp / "out"
+        pid = 0
+        self.assertTrue(run_mod._prctl_subreaper(True))
+        try:
+            with self.assertRaisesRegex(run_mod.JobError, "outside its process group"):
+                run_mod.run("bg", root, out, keep_work=True)
+            self.assertIs(run_mod._prctl_subreaper(None), True)
+            pid = int((out / "work/toy/sub/writer.pid").read_text())
+            self.assertFalse(_pid_is_alive(pid), "the writer is still running")
+        finally:
+            run_mod._prctl_subreaper(False)
+            if pid:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_a_run_that_cannot_adopt_says_so(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        with (
+            mock.patch.object(run_mod, "_prctl_subreaper", return_value=None),
+            self.assertRaisesRegex(run_mod.JobError, "could not check for processes"),
+        ):
+            run_mod.run("toy", root, self.tmp / "out")
+
     def test_the_subreaper_flag_is_switched_off_again(self) -> None:
         job = toy_job()
         root = make_repo(self.tmp, {"toy": job})
@@ -139,6 +166,36 @@ class CommitCheckTests(_TmpCase):
             run_mod.run("toy", root, self.tmp / "out")
         manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
         self.assertIs(manifest["inputs_dirty"], True)
+
+    def test_index_flags_do_not_hide_a_change_during_the_copy(self) -> None:
+        from tests._helpers import git
+
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            with self.subTest(flag=flag):
+                tmp = self.tmp / flag.strip("-")
+                tmp.mkdir()
+                root = make_repo(tmp, {"toy": toy_job()})
+                git(root, "update-index", flag, "toy/sub/input.txt")
+                real = run_mod.copy_inputs
+                target = root / "toy/sub/input.txt"
+                original = target.read_bytes()
+
+                def changed_then_restored(
+                    src: Path,
+                    paths: list[str],
+                    work: Path,
+                    target: Path = target,
+                    original: bytes = original,
+                    real=real,
+                ) -> None:
+                    target.write_text("changed for a moment\n")
+                    real(src, paths, work)
+                    target.write_bytes(original)
+
+                with mock.patch.object(run_mod, "copy_inputs", changed_then_restored):
+                    run_mod.run("toy", root, tmp / "out")
+                manifest = json.loads((tmp / "out/manifest.json").read_text(encoding="utf-8"))
+                self.assertIs(manifest["inputs_dirty"], True)
 
     def test_an_untouched_clean_checkout_stays_clean(self) -> None:
         root = make_repo(self.tmp, {"toy": toy_job()})

@@ -944,37 +944,70 @@ def git_dirty(root: Path, paths: list[str]) -> bool | None:
 
 
 def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -> bool | None:
-    """Return whether the copied inputs in ``work`` hold the tracked bytes of ``paths`` at ``commit``.
+    """Return whether the copied inputs in ``work`` hold the bytes of ``paths`` at ``commit``.
 
-    Compares the copy, not the checkout, so a change made while the inputs were being copied
-    is seen. Files that Git does not track are not compared. ``None`` means Git could not tell.
+    Each file that ``commit`` tracks under ``paths`` is hashed from the copy and compared
+    with its blob in the commit's tree, so neither the checkout nor index flags such as
+    ``assume-unchanged`` or ``skip-worktree`` can hide a change made while the inputs were
+    being copied. Files the commit does not track are not compared. ``None`` means Git could
+    not tell.
     """
+    env = {**git_env(), "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        res = subprocess.run(
-            [
-                "git",
-                *GIT_SAFE_OPTIONS,
-                "-C",
-                str(root),
-                "--work-tree",
-                # Git reads a relative work tree from the -C directory, not from ours.
-                str(work.resolve()),
-                "diff",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                commit,
-                "--",
-                *paths,
-            ],
+        git_dir = subprocess.run(
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", "--absolute-git-dir"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=env,
+        )
+        tree = subprocess.run(
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "ls-tree", "-r", "-z", "--full-tree"]
+            + [commit, "--", *paths],
             capture_output=True,
             timeout=120,
             check=False,
-            env={**git_env(), "GIT_OPTIONAL_LOCKS": "0"},
+            env=env,
         )
-    except (OSError, subprocess.TimeoutExpired):
+        if git_dir.returncode != 0 or tree.returncode != 0:
+            return None
+        expected: dict[bytes, str] = {}
+        for entry in tree.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, name = entry.partition(b"\t")
+            mode, kind, oid = meta.split()
+            # Links are refused by copy_inputs, and submodules are not copied.
+            if kind == b"blob" and mode != b"120000":
+                expected[name] = oid.decode("ascii")
+        if not expected:
+            return True
+        names = sorted(expected)
+        work_abs = work.resolve()
+        for name in names:
+            if b"\n" in name:
+                return None  # hash-object --stdin-paths reads one path per line
+            copied = work_abs / os.fsdecode(name)
+            if copied.is_symlink() or not copied.is_file():
+                return False
+        # Hash the copy as Git would store it (same attributes and filters), in one call.
+        hashed = subprocess.run(
+            ["git", *GIT_SAFE_OPTIONS, "--git-dir", git_dir.stdout.strip()]
+            + ["--work-tree", str(work_abs), "hash-object", "--stdin-paths"],
+            input=b"".join(n + b"\n" for n in names),
+            cwd=work_abs,
+            capture_output=True,
+            timeout=600,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return {0: True, 1: False}.get(res.returncode)
+    if hashed.returncode != 0:
+        return None
+    got = hashed.stdout.decode("ascii", "replace").split()
+    return got == [expected[n] for n in names]
 
 
 def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:
@@ -1420,16 +1453,21 @@ def _execute(
     On Linux, this process is a child subreaper while the job runs, so a process the job
     started in another session is handed to it when its parent exits, and is stopped with the
     job's own process group. If ``report`` is given, ``report["escaped"]`` counts those
-    processes and ``report["unstopped"]`` says whether any could not be stopped. Other systems
-    stop only the job's process group.
+    processes, ``report["unstopped"]`` says whether any could not be stopped, and
+    ``report["unchecked"]`` says that Linux would not let this process adopt them. A process
+    that was already a subreaper stays one. Other systems stop only the job's process group.
     """
     if report is None:
         report = {}
-    report.update(escaped=0, unstopped=False)
+    report.update(escaped=0, unstopped=False, unchecked=False)
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
     was_subreaper = _prctl_subreaper(None)
-    adopting = was_subreaper is False and _prctl_subreaper(True) is True
+    turned_on = was_subreaper is False and _prctl_subreaper(True) is True
+    adopting = was_subreaper is True or turned_on
+    # On Linux the flag should always be available; if it is not, the run cannot show that
+    # nothing it started is still running, so it says so instead of passing.
+    report["unchecked"] = sys.platform.startswith("linux") and not adopting
     known = set(_children(os.getpid())) if adopting else set()
     try:
         with _open_log(out / "stdout.txt") as so, _open_log(out / "stderr.txt") as se:
@@ -1492,8 +1530,8 @@ def _execute(
                 note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
                 _write_log(se, note.encode(), state)
     finally:
-        # Switched off however the run ends, so this process does not keep adopting orphans.
-        if adopting:
+        # Switched off however the run ends, unless it was already on before the run.
+        if turned_on:
             _prctl_subreaper(False)
     return code, timed_out, state["truncated"], state["log_error"], None
 
@@ -1621,6 +1659,11 @@ def run(
             )
         if stop_report.get("unstopped"):
             post_errors.append("processes the job started could not all be stopped")
+        if stop_report.get("unchecked"):
+            post_errors.append(
+                "could not check for processes the job left running in other sessions "
+                "(prctl PR_SET_CHILD_SUBREAPER failed)"
+            )
         if spec["data_branches"]:
             data_root = root / data_dir
             try:
