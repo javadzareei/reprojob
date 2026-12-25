@@ -492,6 +492,51 @@ def snapshot(
     return out
 
 
+def list_all_files(tree: Path) -> set[str]:
+    """Return the relative POSIX paths of all regular files under ``tree``.
+
+    Unlike ``snapshot`` this does not prune ``SKIP_DIRS``, so it sees the cache
+    folders too. Callers use it as the "what existed before the run" baseline.
+    """
+    out: set[str] = set()
+    if not tree.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(tree):
+        dirnames[:] = sorted(dirnames)
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.is_file():
+                out.add(p.relative_to(tree).as_posix())
+    return out
+
+
+def skipped_new_files(tree: Path, existing: set[str]) -> list[str]:
+    """Return new regular files under ``SKIP_DIRS`` that the result snapshot leaves out.
+
+    ``snapshot`` prunes cache directories (``SKIP_DIRS``) entirely, so a file a job
+    writes on purpose into such a folder would otherwise vanish from the manifest with
+    no trace. The caller lists the returned paths in the manifest so a run can never
+    look like it produced nothing when it wrote into a skipped directory. ``existing``
+    is the baseline from ``list_all_files`` taken before the job ran.
+    """
+    out: list[str] = []
+    if not tree.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(tree):
+        # Do not prune SKIP_DIRS here: those folders are exactly what we look into.
+        dirnames[:] = sorted(dirnames)
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(tree).as_posix()
+            if rel in existing:
+                continue
+            if any(part in SKIP_DIRS for part in Path(rel).parts):
+                out.append(rel)
+    return sorted(out)
+
+
 def _executable_files(tree: Path, entries: dict[str, str]) -> set[str]:
     """Return the regular files among ``entries`` that have an execute bit set."""
     out: set[str] = set()
@@ -951,6 +996,35 @@ def git_dirty(root: Path, paths: list[str]) -> bool | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return bool(res.stdout.strip()) if res.returncode == 0 else None
+
+
+def git_error(root: Path) -> str | None:
+    """Explain why ``git_commit`` or ``git_dirty`` could not read Git under ``root``.
+
+    Returns ``None`` when Git answers normally. The manifest stores this text next to
+    the ``null`` commit and dirty flags, so a missing provenance line has a reason.
+    """
+    if is_bundle(root):
+        return None
+    try:
+        res = subprocess.run(
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=git_env(),
+        )
+    except OSError as exc:
+        return f"git could not be started: {exc}"
+    except subprocess.TimeoutExpired:
+        return "git rev-parse HEAD timed out after 30s"
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip().splitlines()
+        return (
+            f"git rev-parse HEAD failed ({res.returncode}): {detail[-1] if detail else 'no output'}"
+        )
+    return None
 
 
 def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:
@@ -1480,6 +1554,7 @@ def run(
 
     pre_git_commit = git_commit(root)
     pre_inputs_dirty = git_dirty(root, spec["paths"])
+    pre_git_error = None if pre_git_commit is not None else git_error(root)
 
     try:
         out.mkdir(parents=True, exist_ok=True)
@@ -1490,6 +1565,7 @@ def run(
     copy_inputs(root, spec["paths"], work)
     before_dirs: set[str] = set()
     before = snapshot(work, directories=before_dirs)
+    before_all = list_all_files(work)
     before_exec = _executable_files(work, before)
     effective_data_mode = data_mode or spec.get("data_mode") or cfg.data.mode
     data_guard = contextlib.ExitStack()
@@ -1545,6 +1621,7 @@ def run(
         "job_spec": spec,
         "command": cmd,
         "git_commit": pre_git_commit,
+        "git_error": pre_git_error,
         "inputs_dirty": pre_inputs_dirty,
         "data_branches": data_commits,
         "data_inputs": data_inputs,
@@ -1570,6 +1647,7 @@ def run(
         after = snapshot(work, skip_paths=mounted_paths, directories=after_dirs)
         after_exec = _executable_files(work, after)
         excluded = 0
+        skipped_new: list[str] = []
         for rel, digest in sorted(after.items()):
             mode_changed = rel in before and (rel in before_exec) != (rel in after_exec)
             if before.get(rel) == digest and not mode_changed:
@@ -1599,6 +1677,13 @@ def run(
                 }
             )
         removed = sorted((before.keys() - after.keys()) | (before_dirs - after_dirs - after.keys()))
+        # Files the job wrote into cache directories (SKIP_DIRS): the snapshot prunes
+        # those folders, so list them instead of leaving them out silently.
+        skipped_new = [
+            rel
+            for rel in skipped_new_files(work, before_all)
+            if not any(rel == m or rel.startswith(m + "/") for m in mounted_paths)
+        ]
         # Mounting creates parent directories that are not job outputs.
         mount_parents = {p.as_posix() for path in mounted_paths for p in Path(path).parents}
         result_dirs = sorted(
@@ -1658,6 +1743,7 @@ def run(
                 "result_symlinks": result_symlinks,
                 "result_directories": result_dirs,
                 "results_excluded": excluded,
+                "results_skipped": skipped_new,
                 "stdout_matches_expected": stdout_ok,
                 "expected_sha256": sums,
                 "expected_sha256_all_ok": all(c["ok"] for c in sums.values()) if sums else None,
@@ -1677,7 +1763,18 @@ def run(
     post_error = "; ".join(post_errors) or None
     manifest["post_run_error"] = post_error
     manifest_path = out / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    # Atomic write, like the data inventory: a crash or a full disk during the write
+    # leaves the previous manifest (or none), never a truncated half of a new one.
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{manifest_path.stem}-", dir=manifest_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     if post_error is not None:
         raise JobError(f"{post_error} (job exit {code}; manifest kept at {manifest_path})")
     if launch_error is not None:
