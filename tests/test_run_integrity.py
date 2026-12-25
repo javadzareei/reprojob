@@ -153,6 +153,30 @@ class CommitCheckTests(_TmpCase):
         manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
         self.assertIs(manifest["inputs_dirty"], False)
 
+    def test_a_relative_output_folder_is_checked_against_the_commit(self) -> None:
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            run_mod.run("toy", root, Path("relative-out"))
+        finally:
+            os.chdir(cwd)
+        manifest = json.loads((self.tmp / "relative-out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+
+@unittest.skipUnless(SUBREAPER, "needs the Linux child subreaper (prctl)")
+class SubreaperResetTests(_TmpCase):
+    def test_the_flag_is_switched_off_when_waiting_fails(self) -> None:
+        out = self.tmp / "out"
+        out.mkdir()
+        with (
+            mock.patch.object(run_mod.subprocess.Popen, "wait", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            run_mod._execute([sys.executable, "-c", "pass"], self.tmp, {}, out, 5, 1000)
+        self.assertIs(run_mod._prctl_subreaper(None), False)
+
 
 class ResultDigestTests(_TmpCase):
     def test_the_digest_is_of_the_copied_bytes(self) -> None:

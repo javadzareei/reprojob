@@ -957,7 +957,8 @@ def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -
                 "-C",
                 str(root),
                 "--work-tree",
-                str(work),
+                # Git reads a relative work tree from the -C directory, not from ours.
+                str(work.resolve()),
                 "diff",
                 "--quiet",
                 "--no-ext-diff",
@@ -1430,70 +1431,70 @@ def _execute(
     was_subreaper = _prctl_subreaper(None)
     adopting = was_subreaper is False and _prctl_subreaper(True) is True
     known = set(_children(os.getpid())) if adopting else set()
-    with _open_log(out / "stdout.txt") as so, _open_log(out / "stderr.txt") as se:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                start_new_session=(os.name == "posix"),
-            )
-        except OSError as exc:
-            if adopting:
-                _prctl_subreaper(False)
-            _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
-            code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
-            return code, False, False, state["log_error"], launch_error_text(exc)
-        assert proc.stdout is not None and proc.stderr is not None
-        pumps = [
-            threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
-            for stream, dst in ((proc.stdout, so), (proc.stderr, se))
-        ]
-        for t in pumps:
-            t.start()
-        stopped_leftovers = False
-        try:
-            code = proc.wait(timeout=timeout)
-            if os.name == "posix":
-                # Stop processes the job left running so they cannot change
-                # the work tree while it is being snapshotted.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                else:
-                    stopped_leftovers = True
-        except subprocess.TimeoutExpired:
-            if os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    proc.kill()
-            else:
-                proc.kill()
-            proc.wait()
-            timed_out, code = True, TIMEOUT_EXIT
-        if adopting:
+    try:
+        with _open_log(out / "stdout.txt") as so, _open_log(out / "stderr.txt") as se:
             try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    start_new_session=(os.name == "posix"),
+                )
+            except OSError as exc:
+                _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
+                code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
+                return code, False, False, state["log_error"], launch_error_text(exc)
+            assert proc.stdout is not None and proc.stderr is not None
+            pumps = [
+                threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
+                for stream, dst in ((proc.stdout, so), (proc.stderr, se))
+            ]
+            for t in pumps:
+                t.start()
+            stopped_leftovers = False
+            try:
+                code = proc.wait(timeout=timeout)
+                if os.name == "posix":
+                    # Stop processes the job left running so they cannot change
+                    # the work tree while it is being snapshotted.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    else:
+                        stopped_leftovers = True
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait()
+                timed_out, code = True, TIMEOUT_EXIT
+            if adopting:
                 escaped, all_stopped = _stop_adopted(known, proc.pid)
-            finally:
-                _prctl_subreaper(False)
-            report.update(escaped=escaped, unstopped=not all_stopped)
-            stopped_leftovers = stopped_leftovers or escaped > 0
-        for t in pumps:
-            # A process outside the job's group can keep a pipe open; do not wait on it forever.
-            t.join(timeout=30)
-        proc.stdout.close()
-        proc.stderr.close()
-        if stopped_leftovers:
-            _write_log(se, b"reprojob: stopped processes the job left running\n", state)
-        if state["truncated"]:
-            note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
-            _write_log(se, note.encode(), state)
+                report.update(escaped=escaped, unstopped=not all_stopped)
+                stopped_leftovers = stopped_leftovers or escaped > 0
+            for t in pumps:
+                # A process outside the job's group can keep a pipe open; do not wait on it forever.
+                t.join(timeout=30)
+            proc.stdout.close()
+            proc.stderr.close()
+            if stopped_leftovers:
+                _write_log(se, b"reprojob: stopped processes the job left running\n", state)
+            if state["truncated"]:
+                note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
+                _write_log(se, note.encode(), state)
+    finally:
+        # Switched off however the run ends, so this process does not keep adopting orphans.
+        if adopting:
+            _prctl_subreaper(False)
     return code, timed_out, state["truncated"], state["log_error"], None
 
 
