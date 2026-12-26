@@ -512,7 +512,7 @@ def list_all_files(tree: Path) -> set[str]:
 
 def _default_file_mode() -> int:
     """Return 0666 with the process umask applied: the mode a plain open() gives."""
-    mask = os.umask(0)
+    mask = os.umask(0)  # NOSONAR: the original mask is restored on the next line
     os.umask(mask)
     return 0o666 & ~mask
 
