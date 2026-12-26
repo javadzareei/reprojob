@@ -12,6 +12,7 @@ tree the user pointed at.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
@@ -46,11 +47,11 @@ def _repo_relpath(root: Path, word: str) -> str | None:
     except JobError:
         return None
     candidate = root / rel
-    if not candidate.exists() or candidate.is_symlink():
-        return None
     try:
+        if not candidate.exists() or candidate.is_symlink():
+            return None
         candidate.resolve().relative_to(root.resolve())
-    except ValueError:
+    except (OSError, ValueError):  # not a usable path, e.g. a name that is too long
         return None
     return rel
 
@@ -123,11 +124,16 @@ def _fit_command(
     for i, word in enumerate(out):
         if word == "{python}":
             continue
-        if (root / workdir / word).exists() and _repo_relpath(root, f"{workdir}/{word}"):
-            continue  # already relative to the workdir
         rel = _repo_relpath(root, word)
+        in_workdir = _repo_relpath(root, f"{workdir}/{word}")
+        if rel is not None and in_workdir is not None and rel != in_workdir:
+            raise _Usage(
+                f"{word} names both {rel} and {in_workdir}; write the command as it runs "
+                "from the repository root, and rename one of them or pass a path that names "
+                "one file"
+            )
         if rel is None:
-            continue
+            continue  # not a file of the repository, or already relative to the workdir
         if not any(_inside(rel, p) for p in paths):
             if (root / rel).is_dir():
                 continue  # e.g. an output folder; the job makes its own
@@ -136,6 +142,8 @@ def _fit_command(
                 "see it; add a --path that holds it"
             )
         fitted = os.path.relpath(rel, workdir).replace(os.sep, "/")
+        if i == 0 and "/" not in fitted:
+            fitted = f"./{fitted}"  # a bare name would be looked up on PATH, not in the workdir
         if fitted != word:
             out[i] = fitted
             notes.append(f"In the command, {word} becomes {fitted} (the job runs in {workdir})")
@@ -168,7 +176,10 @@ def _write_new_file(root: Path, jobs_dir: Path, filename: str, raw: bytes) -> Pa
     link = _symlink_between(root, jobs_dir)
     if link is not None:
         raise JobError(f"refusing to write through symlinked path: {link}")
-    jobs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise JobError(f"cannot create {jobs_dir}: {exc.strerror or exc}") from None
     link = _symlink_between(root, jobs_dir)
     if link is not None:
         raise JobError(f"refusing to write through symlinked path: {link}")
@@ -199,8 +210,14 @@ def _write_new_file(root: Path, jobs_dir: Path, filename: str, raw: bytes) -> Pa
         raise JobError(f"{target} already exists; refusing to overwrite it") from None
     except OSError as exc:
         raise JobError(f"cannot create {target}: {exc.strerror or exc}") from None
-    with os.fdopen(file_fd, "wb") as handle:
-        handle.write(raw)
+    try:
+        with os.fdopen(file_fd, "wb") as handle:
+            handle.write(raw)
+    except OSError as exc:
+        # Leave no partial job file behind; the next `reprojob new` would refuse it.
+        with contextlib.suppress(OSError):
+            target.unlink()
+        raise JobError(f"cannot write {target}: {exc.strerror or exc}") from None
     return target
 
 

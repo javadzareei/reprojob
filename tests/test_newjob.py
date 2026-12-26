@@ -286,3 +286,64 @@ def test_new_config_file_and_jobs_dir_errors(tmp_path, capsys):
         assert newjob.main(_argv(root, "--jobs-dir", outside)) == 2
         assert "is outside" in capsys.readouterr().err
     assert not (tmp_path.parent / "escaped").exists()
+
+
+def test_new_refuses_a_word_that_names_two_files(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    (root / "src" / "src").mkdir()
+    (root / "src" / "src" / "train.py").write_text("print('other')\n", encoding="utf-8")
+    argv = ["train", "--root", str(root), "--path", "src", "--", "python", "src/train.py"]
+    assert newjob.main(argv) == 2
+    assert "names both src/train.py and src/src/train.py" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+def test_new_keeps_a_local_executable_runnable(tmp_path):
+    root = _train_repo(tmp_path)
+    script = root / "src" / "task.sh"
+    script.write_text("#!/bin/sh\necho task\n", encoding="utf-8")
+    script.chmod(0o755)
+    argv = ["task", "--root", str(root), "--path", "src", "--", "./src/task.sh"]
+    assert newjob.main(argv) == 0
+    spec = json.loads((root / "jobs" / "task.json").read_text(encoding="utf-8"))
+    assert spec["command"] == ["./task.sh"]
+
+
+def test_new_leaves_long_arguments_alone(tmp_path):
+    root = _train_repo(tmp_path)
+    code = "print('" + "x" * 300 + "')"
+    argv = ["long", "--root", str(root), "--path", "src", "--", "python", "-c", code]
+    assert newjob.main(argv) == 0
+    spec = json.loads((root / "jobs" / "long.json").read_text(encoding="utf-8"))
+    assert spec["command"] == ["{python}", "-c", code]
+
+
+def test_new_jobs_dir_under_a_file_is_an_error(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    (root / "afile").write_text("x\n", encoding="utf-8")
+    assert newjob.main(_argv(root, "--jobs-dir", "afile/jobs")) == 2
+    assert "cannot create" in capsys.readouterr().err
+
+
+def test_new_removes_a_partial_file_when_the_write_fails(tmp_path, monkeypatch, capsys):
+    root = _train_repo(tmp_path)
+    real_fdopen = newjob.os.fdopen
+
+    class _Broken:
+        def __init__(self, fd):
+            self._handle = real_fdopen(fd, "wb")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+            return False
+
+        def write(self, data):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(newjob.os, "fdopen", lambda fd, mode: _Broken(fd))
+    assert newjob.main(_argv(root)) == 2
+    assert "No space left on device" in capsys.readouterr().err
+    assert not (root / "jobs" / "train.json").exists()
