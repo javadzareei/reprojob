@@ -1127,14 +1127,18 @@ INTERPRETER_PROBE = (
 # Run as the job runs. Everything the package check needs is imported from the standard library
 # (the path that the first probe found, in sys.argv[2:]) before the job's own path counts, so a
 # json.py there cannot change the answer. The first line is written before ``platform`` is
-# imported the way the job would import it.
+# imported the way the job would import it: from its own path, unless its startup code
+# (sitecustomize.py) has loaded it already.
 JOB_PROBE = (
     "import sys\n"
+    "loaded = sys.modules.get('platform')\n"
     "path = sys.path[:] if getattr(sys.flags, 'safe_path', False) else sys.path[1:]\n"
     "sys.path[:] = sys.argv[2:]\n"
     "import email.parser, importlib.metadata as md, json\n"
     "write, dumps = sys.stdout.write, json.dumps\n"
     "sys.modules.pop('platform', None)\n"
+    "if loaded is not None:\n"
+    "    sys.modules['platform'] = loaded\n"
     "sys.path[:] = path\n"
     "pkgs = {}\n"
     "for name in json.loads(sys.argv[1]):\n"
@@ -1152,6 +1156,11 @@ JOB_PROBE = (
     "    seen = {}\n"
     "write(dumps(seen) + '\\n')\n"
 )
+
+
+# Variables that make the dynamic loader put other code into every program it starts. A job may
+# use them, but they could answer in place of the interpreter, so the probes run without them.
+LOADER_INJECTION = ("LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES")
 
 
 def _probe_lines(
@@ -1177,9 +1186,10 @@ def environment(
 ) -> dict[str, Any]:
     """Inspect the Python interpreter, checked packages, lock status, and host hardware.
 
-    Two probes run ``python`` with ``env`` (default: ``os.environ``) in ``cwd``, as the job runs.
-    The first one is isolated (``-I -S``) and gives the version and the implementation, so nothing
-    on the job's ``PYTHONPATH`` can change them. The second one gives the package versions, with
+    Two probes run ``python`` in ``cwd`` with ``env`` (default: ``os.environ``), as the job runs, but
+    without :data:`LOADER_INJECTION`. The first one is isolated (``-I -S``) and gives the version and
+    the implementation, so nothing on the job's ``PYTHONPATH`` can change them; for reprojob's own
+    interpreter it does not get the job's environment at all. The second one gives the package versions, with
     ``PYTHONPATH`` and user site-packages as the job sees them, and what the job itself would read
     as its Python: ``python_seen_by_job`` holds that when it differs, and is ``None`` when not.
     """
@@ -1195,14 +1205,23 @@ def environment(
     interp: dict[str, Any] = {"python": None, "implementation": None}
     packages: dict[str, str | None] = {p: None for p in checked_packages}
     seen: dict[str, str | None] | None = None
-    own = _probe_lines([python, "-I", "-S", "-c", INTERPRETER_PROBE], env, cwd)
-    if own and isinstance(own[0], dict) and {"python", "implementation", "path"} <= own[0].keys():
-        interp = {key: own[0][key] for key in interp}
-        job = _probe_lines(
-            [python, "-c", JOB_PROBE, json.dumps(checked_packages), *own[0]["path"]], env, cwd
-        )
+    if env is not None:
+        env = {name: value for name, value in env.items() if name not in LOADER_INJECTION}
+    own = _probe_lines(
+        [python, "-I", "-S", "-c", INTERPRETER_PROBE], None if python == sys.executable else env, cwd
+    )
+    answer = own[0] if len(own) == 1 and isinstance(own[0], dict) else {}
+    stdlib = answer.get("path")
+    if (
+        all(isinstance(answer.get(key), str) for key in interp)
+        and isinstance(stdlib, list)
+        and all(isinstance(entry, str) for entry in stdlib)
+    ):
+        interp = {key: answer[key] for key in interp}
+        job = _probe_lines([python, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd)
         if job and isinstance(job[0], dict):
-            packages = {p: job[0].get(p) for p in checked_packages}
+            found = {p: job[0].get(p) for p in checked_packages}
+            packages = {p: v if isinstance(v, str) else None for p, v in found.items()}
         view = job[1] if len(job) == 2 and isinstance(job[1], dict) else {}
         view = {key: view.get(key) for key in interp}
         if view != interp:
