@@ -962,9 +962,12 @@ def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -
     nor index flags such as ``assume-unchanged`` or ``skip-worktree`` can hide a change made
     while the inputs were being copied. ``root`` may be a folder inside its repository: the
     index is read from the commit's tree at that folder. Attributes come from the copy and,
-    for files it lacks, from that tree (a ``.gitattributes`` above ``root`` is not read).
-    Files the commit does not track, and the folders ``copy_inputs`` leaves out, are not
-    compared. ``None`` means Git could not tell.
+    for files it lacks, from that tree. A file that still differs is hashed once more with
+    the attributes of the checkout at its full path, so a ``.gitattributes`` above ``root``
+    (line endings set at the top of a repository with several projects) is honoured too.
+    Files the commit does not track, the folders ``copy_inputs`` leaves out, and the files
+    inside a submodule are not compared (a submodule's own commit is not checked either).
+    ``None`` means Git could not tell.
     """
     env = {**git_env(), "GIT_OPTIONAL_LOCKS": "0"}
 
@@ -982,11 +985,16 @@ def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -
         )
 
     try:
-        info = git("-C", str(root), "rev-parse", "--absolute-git-dir", "--show-prefix")
+        info = git(
+            "-C", str(root), "rev-parse", "--absolute-git-dir", "--show-toplevel", "--show-prefix"
+        )
         if info.returncode != 0:
             return None
         lines = info.stdout.decode("utf-8", "surrogateescape").split("\n")
-        git_dir, prefix = lines[0], (lines[1] if len(lines) > 1 else "").rstrip("/")
+        if len(lines) < 2 or not lines[1]:
+            return None
+        git_dir, top = lines[0], lines[1]
+        prefix = (lines[2] if len(lines) > 2 else "").rstrip("/")
         tree = f"{commit}:{prefix}" if prefix else commit
         work_abs = work.resolve()
         base = ("--git-dir", git_dir, "--work-tree", str(work_abs))
@@ -998,11 +1006,58 @@ def inputs_match_commit(root: Path, commit: str, paths: list[str], work: Path) -
             git(*base, "update-index", "-q", "--refresh", cwd=work_abs, index=index)
             skipped = [f":(exclude,glob)**/{d}/**" for d in sorted(SKIP_DIRS)]
             diff = git(
-                *base, "diff-files", "--quiet", "--", *paths, *skipped, cwd=work_abs, index=index
+                *base,
+                "diff-files",
+                "--raw",
+                "-z",
+                "--ignore-submodules=all",
+                "--",
+                *paths,
+                *skipped,
+                cwd=work_abs,
+                index=index,
             )
+            if diff.returncode != 0:
+                return None
+            return _differences_are_attributes_only(diff.stdout, git, top, prefix, work_abs)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return None
-    return {0: True, 1: False}.get(diff.returncode)
+
+
+def _differences_are_attributes_only(
+    raw: bytes,
+    git: Callable[..., subprocess.CompletedProcess[bytes]],
+    top: str,
+    prefix: str,
+    work: Path,
+) -> bool:
+    """Return whether every entry of ``diff-files --raw -z`` output is only a filter difference.
+
+    A modified regular file with its mode unchanged is hashed as if it lay at its full path in
+    the checkout at ``top``, so attributes above the project folder apply; when that hash is
+    the commit's blob, the file is the same. Any other difference (a deleted file, a new mode,
+    a type change) counts as a change.
+    """
+    fields = raw.split(b"\0")
+    i = 0
+    while i + 1 < len(fields) and fields[i]:
+        meta, name = fields[i].decode("ascii").split(), fields[i + 1]
+        i += 2
+        if len(meta) != 5:
+            return False
+        old_mode, new_mode, old_sha, _new_sha, status = meta
+        old_mode = old_mode.lstrip(":")
+        if status != "M" or old_mode != new_mode or old_mode not in ("100644", "100755"):
+            return False
+        rel = name.decode("utf-8", "surrogateescape")
+        full = f"{prefix}/{rel}" if prefix else rel
+        copied = work / rel
+        if copied.is_symlink() or not copied.is_file():
+            return False
+        rehash = git("-C", top, "hash-object", f"--path={full}", "--", str(copied))
+        if rehash.returncode != 0 or rehash.stdout.strip().decode("ascii") != old_sha:
+            return False
+    return True
 
 
 def lock_pins(root: Path, lockfile: str | None) -> dict[str, str]:

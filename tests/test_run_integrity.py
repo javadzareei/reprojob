@@ -365,5 +365,62 @@ class ResultDigestTests(_TmpCase):
         self.assertEqual(made["sha256"], hashlib.sha256(b"changed while copying\n").hexdigest())
 
 
+class ReviewRoundThreeTests(_TmpCase):
+    def test_a_submodule_inside_the_paths_keeps_a_clean_checkout_clean(self) -> None:
+        from tests._helpers import git
+
+        lib = self.tmp / "lib"
+        lib.mkdir()
+        git(lib, "init", "-q")
+        (lib / "lib.txt").write_text("library\n")
+        git(lib, "add", "-A")
+        git(lib, "commit", "-q", "-m", "library")
+        root = make_repo(self.tmp / "proj", {"toy": toy_job()})
+        git(root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "toy/sub/lib")
+        git(root, "commit", "-q", "-m", "a submodule inside the paths")
+        self.assertTrue((root / "toy/sub/lib/.git").is_file())
+        run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+    def _crlf_at_the_top(self) -> Path:
+        from tests._helpers import git
+
+        outer = self.tmp / "outer"
+        root = make_repo(outer, {"toy": toy_job()})
+        shutil.rmtree(root / ".git")
+        git(outer, "init", "-q")
+        (outer / ".gitattributes").write_text("*.txt text eol=crlf\n")
+        git(outer, "add", "-A")
+        git(outer, "commit", "-q", "-m", "project in proj/, attributes at the top")
+        for path in (root / "toy").rglob("*.txt"):
+            path.unlink()
+        git(outer, "checkout", "--", ".")
+        self.assertIn(b"\r\n", (root / "toy/sub/input.txt").read_bytes())
+        return root
+
+    def test_attributes_above_a_subfolder_project_keep_a_clean_checkout_clean(self) -> None:
+        root = self._crlf_at_the_top()
+        run_mod.run("toy", root, self.tmp / "out")
+        manifest = json.loads((self.tmp / "out/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["inputs_dirty"], False)
+
+    def test_a_change_is_still_seen_with_attributes_above_the_project(self) -> None:
+        root = self._crlf_at_the_top()
+        real = run_mod.copy_inputs
+        target = root / "toy/sub/input.txt"
+        original = target.read_bytes()
+
+        def changed_then_restored(src: Path, paths: list[str], work: Path) -> None:
+            target.write_bytes(b"changed for a moment\r\n")
+            real(src, paths, work)
+            target.write_bytes(original)
+
+        with mock.patch.object(run_mod, "copy_inputs", changed_then_restored):
+            run_mod.run("toy", root, self.tmp / "raced")
+        raced = json.loads((self.tmp / "raced/manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(raced["inputs_dirty"], True)
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())
