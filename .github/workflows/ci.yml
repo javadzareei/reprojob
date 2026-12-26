@@ -23,11 +23,11 @@ jobs:
           - os: macos-26-intel
             python-version: "3.13"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -52,6 +52,32 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
 
+      - name: Install each built distribution in a fresh environment and run the CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          # The sdist also supplies examples/ for the jobs, so a file missing from it fails here.
+          tar -xzf dist/*.tar.gz -C "$work"
+          src="$(echo "$work"/reprojob-*)"
+          for kind in wheel sdist; do
+            env_dir="$work/env-$kind"
+            python -m venv "$env_dir"
+            if [ "$kind" = wheel ]; then
+              "$env_dir/bin/python" -m pip install dist/*.whl
+            else
+              "$env_dir/bin/python" -m pip install dist/*.tar.gz
+            fi
+            # Run from outside the checkout: the import must come from the installed package.
+            (cd "$work" && "$env_dir/bin/python" -c "import pathlib, reprojob; p = pathlib.Path(reprojob.__file__).resolve(); assert 'site-packages' in p.parts, p")
+            (
+              cd "$src"
+              "$env_dir/bin/reprojob" --help
+              "$env_dir/bin/reprojob" run --list --jobs-dir examples/jobs
+              "$env_dir/bin/reprojob" run smoke --jobs-dir examples/jobs --out "$work/out-$kind"
+            )
+          done
+
       - name: Run README quickstart commands
         run: |
           reprojob run --list --jobs-dir examples/jobs
@@ -65,10 +91,10 @@ jobs:
     name: workflow lint (zizmor)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
       - run: python -m pip install --only-binary=":all:" zizmor==1.30.1

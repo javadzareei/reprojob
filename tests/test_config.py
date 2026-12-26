@@ -25,6 +25,7 @@ class ConfigTest(unittest.TestCase):
     def test_defaults_without_config_file(self) -> None:
         cfg = config.load_config(self.root)
         self.assertEqual(cfg.jobs_dir, "jobs")
+        self.assertEqual(cfg.timeout_grace_seconds, 5.0)
         self.assertEqual(cfg.data.dir, "data-in")
         self.assertEqual(cfg.data.mode, "symlink")
         self.assertEqual(cfg.data.allowed_branches, ())
@@ -109,6 +110,22 @@ class ConfigTest(unittest.TestCase):
         bad_mode.write_text('[data]\nmode = "ftp"\n', encoding="utf-8")
         with self.assertRaises(config.ConfigError):
             config.load_config(self.root, bad_mode)
+
+    def test_timeout_grace_seconds_roundtrip_and_validation(self) -> None:
+        custom = self.root / "grace.toml"
+        custom.write_text("timeout_grace_seconds = 12.5\n", encoding="utf-8")
+        cfg = config.load_config(self.root, custom)
+        self.assertEqual(cfg.timeout_grace_seconds, 12.5)
+        roundtrip = config.config_from_dict(config.config_to_dict(cfg))
+        self.assertEqual(roundtrip.timeout_grace_seconds, 12.5)
+
+        zero_cfg = config.config_from_dict({"timeout_grace_seconds": 0})
+        self.assertEqual(zero_cfg.timeout_grace_seconds, 0.0)
+        self.assertIs(type(zero_cfg.timeout_grace_seconds), float)
+
+        for bad in (-1, True, "5", 3601, float("nan"), float("inf"), 10**400, -(10**400)):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.config_from_dict({"timeout_grace_seconds": bad})
 
     def test_unsafe_paths_and_remote_rejected_in_config(self) -> None:
         """Unsafe data.dir, remote, and publish paths fail."""
@@ -205,13 +222,66 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(config.ConfigError):
                     config.load_config(sub)
 
+    def test_config_mistakes_are_refused_with_their_message(self) -> None:
+        """Every mistake in the parsed table names the setting that is wrong."""
+        cases = [
+            ([], "configuration root must be a table/object"),
+            ({"lock": "x"}, "lock section must be a table/object"),
+            ({"lock": {"python_prefix": ""}}, "lock.python_prefix must be a non-empty string or null"),
+            ({"lock": {"implementation": ""}}, "lock.implementation must be a non-empty string"),
+            ({"data": []}, "data section must be a table/object"),
+            ({"data": {"ref_prefix": "heads/x"}}, "data.ref_prefix must start with 'refs/'"),
+            (
+                {"data": {"allowed_branches": [""]}},
+                "data.allowed_branches must be a list of non-empty strings",
+            ),
+            ({"data": {"refs": {"a": ""}}}, "data.refs must map non-empty strings to non-empty strings"),
+            ({"kaggle": 1}, "kaggle section must be a table/object"),
+            ({"kaggle": {"slug_prefix": ""}}, "kaggle.slug_prefix must be a non-empty string"),
+            ({"kaggle": {"result_dir": ""}}, "kaggle.result_dir must be a non-empty string"),
+            ({"kaggle": {"max_bundle_bytes": 0}}, "kaggle.max_bundle_bytes must be a positive integer"),
+            ({"kaggle": {"max_bundle_bytes": True}}, "kaggle.max_bundle_bytes must be a positive integer"),
+            ({"kaggle": {"enable_gpu": "yes"}}, "kaggle.enable_gpu must be a boolean"),
+            ({"publish": "x"}, "publish section must be a table/object"),
+            (
+                {"publish": {"sidecar_suffix": ""}},
+                "publish.sidecar_suffix must be a non-empty string or null",
+            ),
+            ({"publish": {"hf_namespace": 3}}, "publish.hf_namespace must be a string"),
+            ({"publish": {"source": 3}}, "publish.source must be a string"),
+        ]
+        for raw, message in cases:
+            with self.subTest(raw=raw), self.assertRaises(config.ConfigError) as cm:
+                config.config_from_dict(raw)
+            self.assertEqual(str(cm.exception), message)
+
+    def test_config_file_mistakes_are_refused_with_their_message(self) -> None:
+        """Every unusable configuration file is named in the message."""
+        missing = self.root / "missing.toml"
+        with self.assertRaises(config.ConfigError) as cm:
+            config.load_config(self.root, missing)
+        self.assertEqual(str(cm.exception), f"configuration file does not exist: {missing}")
+
+        for name, text, message in (
+            ("broken.json", "{", "Expecting property name"),
+            ("list.json", "[]", "JSON root must be an object"),
+            ("pyproject.toml", "[tool]\nreprojob = 3\n", "[tool.reprojob] must be a table"),
+            ("config.yaml", "", "unsupported configuration format (expected .toml or .json)"),
+        ):
+            path = self.root / name
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(name=name), self.assertRaises(config.ConfigError) as cm:
+                config.load_config(self.root, path)
+            self.assertTrue(str(cm.exception).startswith(f"{path}: {message}"), cm.exception)
+
     def test_imports_do_not_mutate_sys_path(self) -> None:
         """Importing reprojob modules never mutates sys.path."""
         code = (
             "import sys\n"
             "before = list(sys.path)\n"
             "import reprojob, reprojob.config, reprojob.run, reprojob.fetch, "
-            "reprojob.kaggle, reprojob.publish, reprojob.cli\n"
+            "reprojob.kaggle, reprojob.publish, reprojob.verify, reprojob.attest, "
+            "reprojob.diff, reprojob.cli\n"
             "assert sys.path == before, (before, sys.path)\n"
         )
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

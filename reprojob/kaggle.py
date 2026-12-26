@@ -67,8 +67,13 @@ from reprojob.run import (
     parse_job_bytes,
     resolve_lock_config,
     safe_relpath,
-    sha256_file,
     utc_now,
+)
+from reprojob.verify import (
+    VerifyError,
+    has_symlink_component,
+    unenforced_problems,
+    verify_run_dir,
 )
 
 PENDING_EXIT = 75
@@ -847,29 +852,6 @@ def submit(
     return 0
 
 
-def _verify_single_file(base_dir: Path, filename: str, expected_sha: Any) -> str | None:
-    """Verify ``base_dir / filename`` is a regular file inside ``base_dir`` with ``expected_sha``."""
-    if not isinstance(expected_sha, str) or not SHA256_HEX.fullmatch(expected_sha):
-        return f"missing or invalid hash for {filename}"
-    candidate = base_dir / filename
-    if candidate.is_symlink() or not candidate.is_file():
-        return f"missing file {filename}"
-    if not candidate.resolve().is_relative_to(base_dir.resolve()):
-        return f"unsafe path {filename}"
-    if sha256_file(candidate) != expected_sha:
-        return f"SHA-256 mismatch for {filename}"
-    return None
-
-
-def _has_symlink_component(base: Path, rel: str) -> bool:
-    cur = base
-    for part in Path(rel).parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
-
-
 def _verify_dir(
     out: Path,
     expect_bundle: str | None = None,
@@ -907,39 +889,20 @@ def _verify_dir(
         )
         return 1, False
     res = out / rdir_safe
-    if _has_symlink_component(out, rdir_safe) or not res.resolve().is_relative_to(out_resolved):
+    if has_symlink_component(out, rdir_safe) or not res.resolve().is_relative_to(out_resolved):
         print(f"verify: unsafe result_dir {rdir_name!r}", file=sys.stderr)
         return 1, False
 
-    manifest_path = res / "manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.resolve().is_relative_to(res.resolve()):
-        print("verify: unsafe manifest.json path", file=sys.stderr)
-        return 1, False
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("results"), list):
-            raise ValueError("manifest.json missing results list")
-        if not isinstance(manifest.get("job"), str) or not manifest["job"]:
-            raise ValueError("manifest.json missing job name")
-        exit_code = manifest.get("exit_code")
-        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
-            raise ValueError("manifest.json missing integer exit_code")
-        if not isinstance(manifest.get("timed_out"), bool):
-            raise ValueError("manifest.json missing boolean timed_out")
-        wall_seconds = manifest.get("wall_seconds")
-        if not isinstance(wall_seconds, (int, float)) or isinstance(wall_seconds, bool):
-            raise ValueError("manifest.json missing numeric wall_seconds")
-        if "git_commit" not in manifest or (
-            manifest["git_commit"] is not None and not isinstance(manifest["git_commit"], str)
-        ):
-            raise ValueError("manifest.json missing valid git_commit")
-        raw_env = manifest.get("environment")
-        if not isinstance(raw_env, dict):
-            raise ValueError("manifest.json environment must be an object")
-        env = raw_env
-    except (OSError, ValueError) as exc:
-        print(f"verify: no readable manifest in the kernel output ({exc})", file=sys.stderr)
+        verified = verify_run_dir(res)
+    except VerifyError as exc:
+        print(f"verify: {exc}", file=sys.stderr)
         return 1, False
+
+    manifest = verified["manifest"]
+    env = manifest["environment"]
+    exit_code = manifest["exit_code"]
+    wall_seconds = manifest["wall_seconds"]
 
     if "job" in boot and boot["job"] != manifest["job"]:
         print(
@@ -967,75 +930,6 @@ def _verify_dir(
             file=sys.stderr,
         )
         return 1, False
-
-    results_dir = res / "results"
-    if (
-        results_dir.is_symlink()
-        or (results_dir.exists() and not results_dir.is_dir())
-        or not results_dir.resolve().is_relative_to(res.resolve())
-    ):
-        print("verify: unsafe results directory", file=sys.stderr)
-        return 1, False
-    results_root = results_dir.resolve()
-    bad_results: list[str] = []
-    declared_paths: set[str] = set()
-    for entry in manifest["results"]:
-        if not isinstance(entry, dict):
-            bad_results.append("<invalid-entry>")
-            continue
-        raw_path = entry.get("path")
-        expected_hash = entry.get("sha256")
-        try:
-            rel = safe_relpath(raw_path, "result path")
-        except JobError:
-            bad_results.append(str(raw_path))
-            continue
-        if rel in declared_paths:
-            bad_results.append(rel)
-            continue
-        declared_paths.add(rel)
-        candidate = results_dir / rel
-        if (
-            _has_symlink_component(results_dir, rel)
-            or not candidate.is_file()
-            or not candidate.resolve().is_relative_to(results_root)
-            or not isinstance(expected_hash, str)
-            or sha256_file(candidate) != expected_hash
-        ):
-            bad_results.append(rel)
-            continue
-        if "bytes" in entry:
-            expected_bytes = entry["bytes"]
-            if (
-                not isinstance(expected_bytes, int)
-                or isinstance(expected_bytes, bool)
-                or candidate.stat().st_size != expected_bytes
-            ):
-                bad_results.append(rel)
-    if results_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(results_dir, followlinks=False):
-            for name in (*dirnames, *filenames):
-                item = Path(dirpath) / name
-                if item.is_symlink():
-                    bad_results.append(item.relative_to(results_dir).as_posix())
-            for fn in filenames:
-                item = Path(dirpath) / fn
-                rel_item = item.relative_to(results_dir).as_posix()
-                if rel_item not in declared_paths:
-                    bad_results.append(rel_item)
-    if bad_results:
-        print(
-            f"verify: {len(bad_results)} result files missing, unsafe, or changed: "
-            f"{bad_results[:5]}",
-            file=sys.stderr,
-        )
-        return 1, False
-
-    for fname, hash_key in (("stdout.txt", "stdout_sha256"), ("stderr.txt", "stderr_sha256")):
-        err = _verify_single_file(res, fname, manifest.get(hash_key))
-        if err:
-            print(f"verify: {err}", file=sys.stderr)
-            return 1, False
 
     if expect_bundle and boot.get("bundle_sha256") != expect_bundle:
         print(
@@ -1090,6 +984,7 @@ def _verify_dir(
                 "job": manifest["job"],
                 "exit_code": exit_code,
                 "timed_out": manifest["timed_out"],
+                "launch_error": manifest.get("launch_error"),
                 "wall_seconds": wall_seconds,
                 "git_commit": manifest["git_commit"],
                 "kernel": boot.get("kernel"),
@@ -1113,13 +1008,19 @@ def _verify_dir(
             indent=1,
         )
     )
-    problems = _unenforced_problems(manifest, env)
+    problems = unenforced_problems(manifest, env, env_label="kernel")
     for problem in problems:
         print(f"verify: warning: {problem}", file=sys.stderr)
     post_run_error = manifest.get("post_run_error")
     if isinstance(post_run_error, str):
         print(f"verify: the run failed after the job ended: {post_run_error}", file=sys.stderr)
         return POST_RUN_ERROR_EXIT, True
+    launch_error = manifest.get("launch_error")
+    if isinstance(launch_error, str):
+        # reprojob run writes 126 or 127 here, but this manifest was downloaded: a run that says
+        # it could not start never ends with 0.
+        print(f"verify: the job's command could not be started: {launch_error}", file=sys.stderr)
+        return int(exit_code) or POST_RUN_ERROR_EXIT, True
     if strict and problems and int(exit_code) == 0:
         print("verify: --strict: treating the warnings above as a failed check", file=sys.stderr)
         return MISMATCH_EXIT, True
@@ -1134,19 +1035,6 @@ def _expected_run_job_exit(exit_code: int, post_run_error: Any) -> int:
         return POST_RUN_ERROR_EXIT
     # Older runners stored a signal death as -N, and the CLI then exited with -N & 0xFF.
     return exit_code & 0xFF if exit_code < 0 else exit_code
-
-
-def _unenforced_problems(manifest: dict[str, Any], env: dict[str, Any]) -> list[str]:
-    """Return what a zero exit code does not cover: lock mismatches and unenforced exact checks."""
-    problems: list[str] = []
-    if env.get("matches_lock") is False:
-        problems.append("the kernel environment does not match the configured lock")
-    if manifest.get("exact_checks_enforced") is False and (
-        manifest.get("stdout_matches_expected") is False
-        or manifest.get("expected_sha256_all_ok") is False
-    ):
-        problems.append("expect_stdout or expect_sha256 differed but was not enforced")
-    return problems
 
 
 def verify(

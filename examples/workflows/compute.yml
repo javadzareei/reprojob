@@ -23,17 +23,26 @@ on:
         description: "kaggle-collect only: optional extra check against the bundle_sha256 from submit"
         required: false
         default: ""
+      attest:
+        description: "actions/self-hosted only: sign results in a separate job with GitHub Artifact Attestations (needs reprojob >= 0.3.0; public repos or Enterprise Cloud)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: compute-${{ github.ref }}-${{ inputs.job }}-${{ inputs.backend }}
   cancel-in-progress: false
 
 jobs:
+  # This job runs the code of your repository, so it can only read. Never add `id-token: write` or
+  # `attestations: write` here: any program that the job starts could then sign in this workflow's name.
   run:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ inputs.backend == 'self-hosted' && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.backend == 'self-hosted' && 1440 || 360 }}
     env:
@@ -43,18 +52,18 @@ jobs:
       EXPECT_BUNDLE: ${{ inputs.expect_bundle }}
       OUT_DIR: out/compute/${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Install reprojob
         # Pin a published release, or install from a Git tag/commit:
-        # python -m pip install --quiet "reprojob @ git+https://github.com/<owner>/reprojob.git@v0.2.2"
-        run: python -m pip install --quiet "reprojob==0.2.2"
+        # python -m pip install --quiet "reprojob @ git+https://github.com/<owner>/reprojob.git@v0.3.0"
+        run: python -m pip install --quiet "reprojob==0.3.0"
 
       - name: Fetch configured data branches
         if: env.BACKEND == 'actions' || env.BACKEND == 'self-hosted'
@@ -73,8 +82,8 @@ jobs:
       - name: Install Kaggle extra
         if: startsWith(env.BACKEND, 'kaggle-')
         shell: bash
-        # Or from Git: "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.2.2"
-        run: python -m pip install --quiet "reprojob[kaggle]==0.2.2"
+        # Or from Git: "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.3.0"
+        run: python -m pip install --quiet "reprojob[kaggle]==0.3.0"
 
       - name: Submit Kaggle kernel
         if: env.BACKEND == 'kaggle-submit'
@@ -127,10 +136,66 @@ jobs:
           print(f"{e['backend']}: Python {e['python']} (matches lock: {e['matches_lock']}), {e['cpus']} CPUs, {e['mem_total_mb']} MB")
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: compute-${{ env.JOB }}-${{ env.BACKEND }}-${{ github.run_id }}
           path: ${{ env.OUT_DIR }}
+          # Names that start with a dot are left out by default, and an incomplete run is not signed.
+          include-hidden-files: ${{ inputs.attest }}
           retention-days: 7
           if-no-files-found: ignore
+
+  # Opt-in (`attest: true`). Signs what the job above handed over, and runs nothing from the repository.
+  # Private repositories need GitHub Enterprise Cloud:
+  # https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations
+  sign:
+    needs: run
+    if: inputs.attest && (inputs.backend == 'actions' || inputs.backend == 'self-hosted')
+    permissions:
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JOB: ${{ inputs.job }}
+      BACKEND: ${{ inputs.backend }}
+      RUN_DIR: signed-run
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install reprojob for signing
+        # `reprojob attest` needs 0.3.0 or newer.
+        run: python -m pip install --quiet "reprojob==0.3.0"
+
+      - name: Download the run
+        # The archive comes from the job that runs your code. Use v7.0.0 or newer: older versions
+        # can unpack a crafted archive outside `path` (GHSA-6jrj-vc65-c983).
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: compute-${{ env.JOB }}-${{ env.BACKEND }}-${{ github.run_id }}
+          path: ${{ env.RUN_DIR }}
+
+      - name: Verify the run and build the attestation statement
+        run: reprojob attest "$RUN_DIR"
+
+      - name: Sign attestation with GitHub Artifact Attestations
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ env.RUN_DIR }}/results/**
+            ${{ env.RUN_DIR }}/stdout.txt
+            ${{ env.RUN_DIR }}/stderr.txt
+          predicate-type: https://github.com/javadzareei/reprojob/blob/main/docs/attestation-v1.md
+          predicate-path: ${{ env.RUN_DIR }}/attestation.predicate.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: attestation-${{ env.JOB }}-${{ env.BACKEND }}-${{ github.run_id }}
+          path: |
+            ${{ env.RUN_DIR }}/attestation.intoto.json
+            ${{ env.RUN_DIR }}/attestation.predicate.json
+          retention-days: 7
+          if-no-files-found: error

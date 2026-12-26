@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-24)
+
+You can now check a finished run again, compare two runs, and sign results on GitHub so that others can see where they came from. Nothing has to be changed when you upgrade. `manifest.json` has two new keys, `strict` and `strict_lock_problems`. As with every new version, `kaggle build` gives the same job a new `bundle_sha256`, because the bundle contains reprojob itself; 0.3.0 still collects and verifies kernels that 0.2.2 submitted.
+
+- `reprojob verify DIR` checks the results, the logs and the list of inputs of a finished run against its `manifest.json`. Thanks to @Margish-sojitra.
+- `reprojob diff A B` compares two runs: exit code, environment, commit, inputs, results, logs, checks and time. It exits `1` when the results or stdout differ. It compares what the two manifests recorded, not the files as they are now, so run `reprojob verify` on both first. Thanks to @Margish-sojitra.
+- `reprojob attest DIR` verifies a run and writes a statement about it that GitHub Artifact Attestations can sign. Paths, the interpreter and other details of the host are replaced by hashes unless you pass `--include-host-env`. The example workflow [compute.yml](examples/workflows/compute.yml) signs in a job of its own that runs none of your code; [docs/attestation.md](docs/attestation.md) says what a signature proves and what it does not. Thanks to @Margish-sojitra.
+- `reprojob run --strict` ends with exit code `4` when the job succeeded but the run cannot show that it matched its lock, so CI can stop there. `strict_lock_problems` in the manifest names the reasons ([#5](https://github.com/javadzareei/reprojob/issues/5)).
+
 ## 0.2.2 (2026-12-22)
 
 Fixes for jobs that could use the wrong settings or lose data, and for the record of a run. Two things to know when you upgrade: folders of fetched data are read-only now, so run `chmod -R u+w data-in` before you delete them by hand, and `kaggle build` refuses a folder that holds other files.

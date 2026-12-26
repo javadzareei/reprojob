@@ -5,25 +5,23 @@ See the [planned milestones](docs/ROADMAP.md) for longer-term work.
 <!-- status:start -->
 ## Current status
 
-Last reviewed: 2026-12-17. This section lists the open issues and pull requests on that date, so you can see what is known, what is being worked on and where help is welcome. The issue tracker is always more current: [open issues](https://github.com/javadzareei/reprojob/issues), [good first issues](https://github.com/javadzareei/reprojob/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22), [help wanted](https://github.com/javadzareei/reprojob/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
+Last reviewed: 2026-12-24. This section lists the open issues and pull requests on that date, so you can see what is known, what is being worked on and where help is welcome. The issue tracker is always more current: [open issues](https://github.com/javadzareei/reprojob/issues), [good first issues](https://github.com/javadzareei/reprojob/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22), [help wanted](https://github.com/javadzareei/reprojob/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
 
 ### In progress
 
 Pull requests under review or being revised:
 
-- [#22](https://github.com/javadzareei/reprojob/pull/22) Explain Windows fetch lock failures and include the lock path
-- [#24](https://github.com/javadzareei/reprojob/pull/24) fix(fetch): include git stderr in errors and add timeouts to git calls
 - [#37](https://github.com/javadzareei/reprojob/pull/37) fix(kaggle): verify pre-submit output hashes and record mounted dataset versions
+- [#42](https://github.com/javadzareei/reprojob/pull/42) fix(kaggle): enforce pre-submit expected outputs and record mounted dataset versions (#23)
+- [#54](https://github.com/javadzareei/reprojob/pull/54) ci: move GitHub Actions off deprecated Node.js 20
+- [#79](https://github.com/javadzareei/reprojob/pull/79) feat: add reprojob new to write a job file
+- [#86](https://github.com/javadzareei/reprojob/pull/86) Send SIGTERM with grace period before SIGKILL on timeout (#11)
 
 ### Known problems
 
 Confirmed bugs. A fix is welcome for any of them; comment on the issue first so two people do not do the same work.
 
-- [#8](https://github.com/javadzareei/reprojob/issues/8) A second submit of the same job overwrites the first receipt
-- [#15](https://github.com/javadzareei/reprojob/issues/15) Failed collect blocks the next collect; build writes into a populated folder
-- [#18](https://github.com/javadzareei/reprojob/issues/18) Windows fetch lock gives up after about 10 seconds with a bare OSError (good first issue) - pull request #22 open
-- [#20](https://github.com/javadzareei/reprojob/issues/20) git fetch errors lose git's stderr, and git calls have no timeout (good first issue) - pull request #24 open
-- [#23](https://github.com/javadzareei/reprojob/issues/23) Kaggle verify trusts a manifest the kernel wrote (help wanted) - pull request #37 open
+- [#23](https://github.com/javadzareei/reprojob/issues/23) Kaggle verify trusts a manifest the kernel wrote (help wanted) - pull request #37, #42 open
 
 ### Good first issues
 
@@ -31,25 +29,23 @@ Small, self-contained tasks with acceptance criteria, suitable for a first contr
 
 - [#2](https://github.com/javadzareei/reprojob/issues/2) Verify wheels and source archives in CI
 - [#3](https://github.com/javadzareei/reprojob/issues/3) Pin actions in the example workflow templates (documentation)
-- [#4](https://github.com/javadzareei/reprojob/issues/4) Add read-only data mounts
-- [#5](https://github.com/javadzareei/reprojob/issues/5) Add a strict reproducibility mode
 - [#7](https://github.com/javadzareei/reprojob/issues/7) Optional extras have no version floor
-- [#10](https://github.com/javadzareei/reprojob/issues/10) Snapshot ignores empty directories
-- [#34](https://github.com/javadzareei/reprojob/issues/34) Move CI off GitHub Actions that target the deprecated Node.js 20 (help wanted)
+- [#34](https://github.com/javadzareei/reprojob/issues/34) Move CI off GitHub Actions that target the deprecated Node.js 20 (help wanted) - pull request #54 open
 
 ### Help wanted
 
 Larger tasks where outside help is especially welcome.
 
+- [#4](https://github.com/javadzareei/reprojob/issues/4) Add read-only data mounts
 - [#19](https://github.com/javadzareei/reprojob/issues/19) Receipt provenance that links input hashes across tools
+- [#78](https://github.com/javadzareei/reprojob/issues/78) Write a job file from a command line: reprojob new - pull request #79 open
 
 ### Other planned improvements
 
 Accepted ideas and maintenance work that is not scheduled yet.
 
 - [#9](https://github.com/javadzareei/reprojob/issues/9) Exit codes collide with config errors and the job's own codes
-- [#11](https://github.com/javadzareei/reprojob/issues/11) Timeout kills with SIGKILL and no SIGTERM grace period
-- [#36](https://github.com/javadzareei/reprojob/issues/36) Pin the PyPI publish action in release.yml to a commit SHA
+- [#11](https://github.com/javadzareei/reprojob/issues/11) Timeout kills with SIGKILL and no SIGTERM grace period - pull request #86 open
 
 <!-- status:end -->
 

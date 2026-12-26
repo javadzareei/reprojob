@@ -71,8 +71,8 @@ jobs:
 
       - name: Install reprojob with Hugging Face extra
         # Pin a published release, or install from a Git tag/commit:
-        # python -m pip install --quiet "reprojob[hf] @ git+https://github.com/<owner>/reprojob.git@v0.2.2"
-        run: python -m pip install --quiet "reprojob[hf]==0.2.2"
+        # python -m pip install --quiet "reprojob[hf] @ git+https://github.com/<owner>/reprojob.git@v0.3.0"
+        run: python -m pip install --quiet "reprojob[hf]==0.3.0"
 
       - name: Verify SHA256SUMS and required files
         run: |
@@ -116,8 +116,8 @@ jobs:
 
       - name: Install reprojob with Kaggle extra
         # Pin a published release, or install from a Git tag/commit:
-        # python -m pip install --quiet "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.2.2"
-        run: python -m pip install --quiet "reprojob[kaggle]==0.2.2"
+        # python -m pip install --quiet "reprojob[kaggle] @ git+https://github.com/<owner>/reprojob.git@v0.3.0"
+        run: python -m pip install --quiet "reprojob[kaggle]==0.3.0"
 
       - name: Verify SHA256SUMS and required files
         run: |

@@ -26,6 +26,7 @@ Each job lives at `<jobs_dir>/<job>.json`, where `<job>` matches `^[a-z0-9][a-z0
 | `workdir` | `string` | Yes | Safe repository-relative **directory** inside one of `paths` |
 | `command` | `list[string]` | Yes | Non-empty argv list; `{python}` expands to `sys.executable` |
 | `timeout_minutes` | `int` | Yes | Integer from `1` to `720` |
+| `timeout_grace_seconds` | `number` | No | Grace period in seconds (`0` to `3600`, default `5.0` from project config) between `SIGTERM` and `SIGKILL` on POSIX timeout |
 | `env` | `dict[string, string]` | No | Extra environment variables set for the job's process |
 | `pass_env` | `list[string]` | No | Names of variables to pass through from the caller's environment. A job inherits only a short allow-list (`PATH`, `HOME`, locale, temp dirs, Python and thread-count settings, Windows system variables) plus the names listed here; tokens such as `GH_TOKEN`, `KAGGLE_API_TOKEN` or `HF_TOKEN` reach a job only if it names them |
 | `expect_stdout` | `string` | No | Safe relative path inside `paths` that `stdout.txt` must match byte-for-byte |
@@ -45,7 +46,7 @@ Every repository-relative path in a job spec, configuration (`jobs_dir`, `lock.f
 - Normalized POSIX path is not empty and not `.` (rejecting `.`, `./`, `./.`). Because `workdir` cannot be `.`, commands that need to run from the repository root should set `workdir` to a subfolder inside `paths` and change directory to `..` (as shown in `examples/jobs/unit-tests.json`).
 - Contains no `..` component and no `.git` component
 
-Additionally, `reprojob run` refuses symlinks anywhere in `spec["paths"]`, requires `--out` to stay outside `spec["paths"]` and mounted data branch directories, validates `workdir` and `expect_stdout` upfront, captures pre-run `git_commit`, `inputs_dirty`, and `expect_stdout` bytes before copying/executing, runs timeouts against the child's process group on POSIX (`start_new_session=True`), stops any process the job left running in that group before taking the result snapshot (and notes it in `stderr.txt`; a process that starts its own session is not reached), and uses a unique per-run suffix when `--out` is omitted.
+Additionally, `reprojob run` refuses symlinks anywhere in `spec["paths"]`, requires `--out` to stay outside `spec["paths"]` and mounted data branch directories, validates `workdir` and `expect_stdout` upfront, captures pre-run `git_commit`, `inputs_dirty`, and `expect_stdout` bytes before copying/executing, runs timeouts against the child's process group on POSIX (`start_new_session=True`, sending `SIGTERM`, waiting up to `timeout_grace_seconds`, then `SIGKILL`), stops any process the job left running in that group before taking the result snapshot (and notes it in `stderr.txt`; a process that starts its own session is not reached), and uses a unique per-run suffix when `--out` is omitted.
 
 Every Git command `reprojob` runs ignores system and global Git config (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` set to the null device), never prompts for credentials, and passes `-c core.fsmonitor=false -c protocol.ext.allow=never`. Set `REPROJOB_GIT_CONFIG=inherit` to use your global and system config again. `git_commit` and `inputs_dirty` come from Git whenever `--root` is a Git checkout; `BUNDLE_INFO.json` is used only inside an extracted bundle that has no `.git`.
 
@@ -54,10 +55,11 @@ Every Git command `reprojob` runs ignores system and global Git config (`GIT_CON
 Every `reprojob run` writes `<out>/manifest.json` (`manifest_version: 1`) together with `stdout.txt`, `stderr.txt`, and `results/`:
 
 - Provenance: `job`, `job_file_sha256`, `job_spec` (written verbatim — never put secrets in `job_spec.env`), `command`, `git_commit`, `inputs_dirty`, `data_branches`, `data_inputs` (per-branch verified inventory summary: `commit`, `files`, `symlinks`, `inventory_sha256`), `data_mode`
-- Timing and outcome: `started_utc`, `finished_utc`, `wall_seconds`, `exit_code` (`128 + N` for a job killed by signal N), `signal` (N, or `null`), `timed_out`, `output_truncated` (a stream passed the 256 MiB cap), `post_run_error` (an error after the job ended, such as data that changed during the run, a job log that could not be written, or a failure while recording results; the manifest is still written and the run exits `2`)
+- Timing and outcome: `started_utc`, `finished_utc`, `wall_seconds`, `exit_code` (`128 + N` for a job killed by signal N), `signal` (N, or `null`), `timed_out`, `launch_error` (why the command could not be started, such as `Exec format error (ENOEXEC)`, with no path in it; `null` when it started; the run then exits `126`, or `127` when the command was not found), `output_truncated` (a stream passed the 256 MiB cap), `post_run_error` (an error after the job ended, such as data that changed during the run, a job log that could not be written, or a failure while recording results; the manifest is still written and the run exits `2`)
 - Environment: `interpreter` (the Python the lock probe ran), `python`, `implementation`, `packages`, `lock_file`, `lock_file_sha256`, `lock_python_prefix`, `lock_packages`, `matches_lock`, `platform`, `machine`, `cpus`, `cpu_model`, `mem_total_mb`, `backend`, `github_run`, `codespace`, `job_python_env` (the job's `PYTHONPATH` and `PYTHONHASHSEED`, `null` when unset)
 - Integrity: `inputs` (`files`, `directories`, `sha256_of_listing`, `digests`), `results` (`path`, `sha256`, `bytes`, `status`; a file whose only change is its execute bit counts as `changed`), `result_symlinks` (`path`, `target`, `status` for symlinks the job left in `work/`; they are recorded, never followed or copied), `result_directories` (new directories), `results_excluded`, `removed_inputs` (files and directories), `stdout_sha256`, `stderr_sha256`
 - Exact checks: `stdout_matches_expected`, `expected_sha256`, `expected_sha256_all_ok`, `exact_checks_enforced`
+- Strict mode: `strict` (whether `--strict` was passed) and `strict_lock_problems` (`null` without `--strict`, and also when recording the results failed (`post_run_error`); otherwise the list of reasons the run cannot show it matched the lock, empty when it did)
 
 ## Lock-Aware Exact Checks
 
@@ -67,6 +69,7 @@ Byte-exact reproducibility checks (`expect_stdout` and `expect_sha256`) are sens
 - **Probe**: `python`, `implementation` and `packages` come from the job's own Python (`command[0]` when it names a Python such as `python3` or `.venv/bin/python`, otherwise reprojob's interpreter), run with the job's environment in its `workdir`, so `PYTHONPATH`, user site-packages and virtual environments count as they do for the job.
 - If `environment.matches_lock` is `True` (or `None` when no lock check is configured), `exact_checks_enforced` is `True` and a mismatch changes exit code `0` to `3`.
 - If `environment.matches_lock` is `False` (for example, inside a Kaggle container with a different Python or library version), `exact_checks_enforced` is `False`: mismatches are still recorded in `manifest.json`, but exit code `0` is preserved.
+- `reprojob run --strict` (for CI) turns a job's exit `0`, or `3`, into `4` when no lock file is configured, `command[0]` is not a Python (`interpreter_unknown`: the probe would only see reprojob's own interpreter), or the runtime differs from the lock, and lists the reasons in `strict_lock_problems`. A job's own non-zero exit, a timeout and a post-run error keep their codes.
 
 ## Data Branch Lifecycle (`fetch` and `mount_data`)
 

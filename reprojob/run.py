@@ -30,7 +30,12 @@ Exit status:
     - ``0``: job succeeded and all enforced exact checks passed.
     - ``2``: invalid job specification, configuration, or CLI arguments.
     - ``3``: job exited 0, but ``expect_stdout`` or ``expect_sha256`` differed under a matching lock.
-    - ``124``: job exceeded its timeout.
+    - ``4``: with ``--strict``, job exited 0, but no lock file is configured or the runtime does not
+      match it (``strict_lock_problems`` in the manifest says what differed).
+    - ``124``: job exceeded its timeout (``timed_out`` in the manifest).
+    - ``126``: the command was found but could not be started, for example without execute
+      permission or when the file is not a valid executable (``launch_error`` in the manifest).
+    - ``127``: the command was not found (``launch_error`` in the manifest).
     - Otherwise: the job's own exit code.
 """
 
@@ -39,6 +44,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fnmatch
 import hashlib
 import json
@@ -59,6 +65,7 @@ from typing import IO, Any
 
 from reprojob.config import (
     BUNDLE_INFO,
+    DEFAULT_TIMEOUT_GRACE_SECONDS,
     VALID_DATA_MODES,
     ConfigError,
     LockConfig,
@@ -67,6 +74,7 @@ from reprojob.config import (
     load_config,
     lock_config_from_dict,
     validate_relpath,
+    validate_timeout_grace,
 )
 
 JOB_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
@@ -78,7 +86,13 @@ SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 COMMIT_MARKER = ".reprojob-commit"
 INVENTORY_DIR = ".reprojob-inventories"
 TIMEOUT_EXIT = 124
+# The job's command could not be started: 127 when it was not found, 126 for every other
+# reason (no permission, not a valid executable, ...), as POSIX shells do. A job can return
+# these codes itself; `launch_error` in the manifest tells the two apart.
+NOT_FOUND_EXIT = 127
+CANNOT_START_EXIT = 126
 MISMATCH_EXIT = 3
+STRICT_LOCK_EXIT = 4
 MANIFEST_VERSION = 1
 # Most bytes kept in each of stdout.txt and stderr.txt.
 MAX_LOG_BYTES = 256 * 1024 * 1024
@@ -148,6 +162,7 @@ KNOWN_JOB_KEYS = {
     "workdir",
     "command",
     "timeout_minutes",
+    "timeout_grace_seconds",
     "env",
     "pass_env",
     "kaggle",
@@ -319,6 +334,14 @@ def parse_job_bytes(
     timeout = spec.get("timeout_minutes")
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 720:
         raise JobError(f"{source}: timeout_minutes must be an integer from 1 to 720")
+
+    if "timeout_grace_seconds" in spec:
+        try:
+            spec["timeout_grace_seconds"] = validate_timeout_grace(
+                spec["timeout_grace_seconds"], f"{source}: timeout_grace_seconds"
+            )
+        except ConfigError as exc:
+            raise JobError(str(exc)) from exc
 
     env = spec.get("env", {})
     if not isinstance(env, dict) or not all(
@@ -1091,6 +1114,42 @@ def environment(
     }
 
 
+def strict_lock_problems(
+    env_info: dict[str, Any], lock_config: LockConfig, command: list[str] | None = None
+) -> list[str]:
+    """Return why ``env_info`` does not prove a run matched its lock; empty when it does.
+
+    Used by ``reprojob run --strict``. Each entry is one stable word, so CI can read it:
+    ``no_lock_file``, ``interpreter_unknown``, ``interpreter_probe_failed``, ``python``,
+    ``implementation``, ``no_checked_packages`` or ``package:<name>``. Without
+    ``lock.python_prefix`` the Python version itself is not compared, only the implementation.
+    ``interpreter_unknown`` means ``command[0]`` is neither ``{python}`` nor a Python (a shell,
+    ``uv``, ``make``, a script), so the probe could only look at reprojob's own interpreter.
+    """
+    problems: list[str] = []
+    if lock_config.file is None:
+        problems.append("no_lock_file")
+    if command and command[0] != "{python}" and not PYTHON_NAME.match(Path(command[0]).name):
+        problems.append("interpreter_unknown")
+    if env_info.get("python") is None:
+        problems.append("interpreter_probe_failed")
+        return problems
+    prefix = lock_config.python_prefix
+    if prefix is not None and not env_info["python"].startswith(prefix):
+        problems.append("python")
+    if env_info.get("implementation") != lock_config.implementation:
+        problems.append("implementation")
+    if lock_config.file is not None:
+        expected = env_info.get("lock_packages") or {}
+        if not expected:
+            problems.append("no_checked_packages")
+        got = env_info.get("packages") or {}
+        for name in sorted(expected):
+            if expected[name] is None or got.get(name) != expected[name]:
+                problems.append(f"package:{name}")
+    return problems
+
+
 def resolve_jobs_dir(
     root: Path,
     config: ReprojobConfig,
@@ -1236,6 +1295,52 @@ def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any]) -> 
         pass
 
 
+def _group_exists(pgid: int) -> bool:
+    """Whether a process group still has a member that can be signalled."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Send ``sig`` to ``proc``'s process group on POSIX, falling back to ``proc`` itself."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+
+
+def _stop_timed_out(proc: subprocess.Popen[bytes], grace_seconds: float) -> None:
+    """Stop a timed-out job, waiting up to ``grace_seconds`` after SIGTERM before SIGKILL."""
+    if os.name == "posix":
+        if grace_seconds > 0:
+            deadline = time.monotonic() + grace_seconds
+            _signal_process_group(proc, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=grace_seconds)
+            # A shell or wrapper ends at once on SIGTERM; the program it started may still be saving.
+            while time.monotonic() < deadline and _group_exists(proc.pid):
+                time.sleep(0.05)
+        _signal_process_group(proc, signal.SIGKILL)
+    else:
+        proc.kill()
+    proc.wait()
+
+
+def launch_error_text(exc: OSError) -> str:
+    """Say why a command could not be started, without the paths that ``str(exc)`` names."""
+    reason = exc.strerror or type(exc).__name__
+    name = errno.errorcode.get(exc.errno) if isinstance(exc.errno, int) else None
+    return f"{reason} ({name})" if name else reason
+
+
 def _execute(
     cmd: list[str],
     cwd: Path,
@@ -1243,12 +1348,15 @@ def _execute(
     out: Path,
     timeout: float,
     max_log_bytes: int,
-) -> tuple[int, bool, bool, str | None]:
+    *,
+    timeout_grace_seconds: float = DEFAULT_TIMEOUT_GRACE_SECONDS,
+) -> tuple[int, bool, bool, str | None, str | None]:
     """Run ``cmd`` with output captured to ``out``.
 
-    Returns (exit code, timed out, truncated, log error). Each of ``stdout.txt`` and
-    ``stderr.txt`` keeps at most ``max_log_bytes`` bytes. The log error says why a log could
-    not be written; the job still runs to its own end.
+    Returns (exit code, timed out, truncated, log error, launch error). Each of ``stdout.txt``
+    and ``stderr.txt`` keeps at most ``max_log_bytes`` bytes. The log error says why a log could
+    not be written; the job still runs to its own end. The launch error says why the command
+    could not be started at all, and is ``None`` when it started.
     """
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
@@ -1264,12 +1372,8 @@ def _execute(
             )
         except OSError as exc:
             _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
-            code = (
-                127
-                if isinstance(exc, FileNotFoundError)
-                else (126 if isinstance(exc, PermissionError) else 2)
-            )
-            return code, False, False, state["log_error"]
+            code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
+            return code, False, False, state["log_error"], launch_error_text(exc)
         assert proc.stdout is not None and proc.stderr is not None
         pumps = [
             threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
@@ -1290,16 +1394,7 @@ def _execute(
                 else:
                     stopped_leftovers = True
         except subprocess.TimeoutExpired:
-            if os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    proc.kill()
-            else:
-                proc.kill()
-            proc.wait()
+            _stop_timed_out(proc, timeout_grace_seconds)
             timed_out, code = True, TIMEOUT_EXIT
         for t in pumps:
             # A process outside the job's group can keep a pipe open; do not wait on it forever.
@@ -1311,7 +1406,7 @@ def _execute(
         if state["truncated"]:
             note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
             _write_log(se, note.encode(), state)
-    return code, timed_out, state["truncated"], state["log_error"]
+    return code, timed_out, state["truncated"], state["log_error"], None
 
 
 def run(
@@ -1321,21 +1416,36 @@ def run(
     *,
     keep_work: bool = False,
     timeout_seconds: float | None = None,
+    timeout_grace_seconds: float | None = None,
     config: ReprojobConfig | None = None,
     jobs_dir: Path | None = None,
     data_mode: str | None = None,
     max_log_bytes: int = MAX_LOG_BYTES,
+    strict: bool = False,
 ) -> int:
     """Execute job ``name`` from ``root``, writing results and ``manifest.json`` to ``out``.
 
-    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests). ``stdout.txt`` and
-    ``stderr.txt`` each keep at most ``max_log_bytes`` bytes.
+    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests).
+    ``timeout_grace_seconds`` overrides how long to wait after ``SIGTERM`` before sending
+    ``SIGKILL`` on timeout (POSIX). ``stdout.txt`` and ``stderr.txt`` each keep at most
+    ``max_log_bytes`` bytes. With ``strict``, a job that exited 0 ends with
+    ``STRICT_LOCK_EXIT`` when no lock file is configured or the runtime differs from it; the
+    job's own failure, a timeout and an error after the run keep their codes.
     """
     if timeout_seconds is not None and timeout_seconds < 0:
         raise JobError("timeout_seconds must be non-negative")
     cfg = config or load_config(root)
     directory = resolve_jobs_dir(root, cfg, jobs_dir)
     spec, raw = load_job(name, directory, config=cfg)
+    raw_grace = (
+        timeout_grace_seconds
+        if timeout_grace_seconds is not None
+        else spec.get("timeout_grace_seconds", cfg.timeout_grace_seconds)
+    )
+    try:
+        effective_grace = validate_timeout_grace(raw_grace, "timeout_grace_seconds")
+    except ConfigError as exc:
+        raise JobError(str(exc)) from exc
     lock_cfg = resolve_lock_config(spec, cfg)
     if lock_cfg.file is not None:
         lock_pins(root, lock_cfg.file)
@@ -1401,13 +1511,14 @@ def run(
         cmd = [python if c == "{python}" else c for c in spec["command"]]
         env = job_environment(spec)
         started, t0 = utc_now(), time.monotonic()
-        code, timed_out, truncated, log_error = _execute(
+        code, timed_out, truncated, log_error, launch_error = _execute(
             cmd,
             work_cwd,
             env,
             out,
             timeout_seconds if timeout_seconds is not None else spec["timeout_minutes"] * 60,
             max_log_bytes,
+            timeout_grace_seconds=effective_grace,
         )
         wall = round(time.monotonic() - t0, 3)
         # Popen reports a job killed by signal N as -N. Record 128 + N, the status a shell
@@ -1444,11 +1555,15 @@ def run(
         "exit_code": code,
         "signal": killed_by,
         "timed_out": timed_out,
+        "launch_error": launch_error,
         "output_truncated": truncated,
+        "strict": strict,
+        "strict_lock_problems": None,
     }
     results: list[dict[str, Any]] = []
     result_symlinks: list[dict[str, str]] = []
     exact_ok = True
+    strict_failed = False
     try:
         mounted_paths = {f"{data_dir}/{branch}" for branch in spec["data_branches"]}
         after_dirs: set[str] = set()
@@ -1499,12 +1614,17 @@ def run(
         env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
         enforce = env_info["matches_lock"] is not False
         stdout_ok: bool | None = None
+        stdout_line_endings_differ = False
         if expected_stdout_bytes is not None:
-            stdout_ok = (
-                not truncated
-                and log_error is None
-                and (out / "stdout.txt").read_bytes() == expected_stdout_bytes
-            )
+            stdout_ok = False
+            if not truncated and log_error is None:
+                stdout_bytes = (out / "stdout.txt").read_bytes()
+                stdout_ok = stdout_bytes == expected_stdout_bytes
+                if not stdout_ok:
+                    stdout_line_endings_differ = stdout_bytes.replace(
+                        b"\r\n", b"\n"
+                    ) == expected_stdout_bytes.replace(b"\r\n", b"\n")
+                del stdout_bytes
         sums = {}
         for rel, h in sorted(spec["expect_sha256"].items()):
             got = after.get(rel)
@@ -1515,8 +1635,13 @@ def run(
                     got = sha256_file(candidate)
             sums[rel] = {"expected": h, "got": got, "ok": got == h}
         exact_ok = stdout_ok is not False and all(c["ok"] for c in sums.values())
+        job_exited_zero = code == 0 and not timed_out
         if code == 0 and enforce and not exact_ok:
             code = MISMATCH_EXIT
+        problems = strict_lock_problems(env_info, lock_cfg, spec["command"]) if strict else None
+        if problems and job_exited_zero:
+            code = STRICT_LOCK_EXIT
+            strict_failed = True
         manifest.update(
             {
                 "exit_code": code,
@@ -1537,6 +1662,7 @@ def run(
                 "expected_sha256": sums,
                 "expected_sha256_all_ok": all(c["ok"] for c in sums.values()) if sums else None,
                 "exact_checks_enforced": enforce,
+                "strict_lock_problems": problems,
                 "removed_inputs": removed,
                 "stdout_sha256": sha256_file(out / "stdout.txt"),
                 "stderr_sha256": sha256_file(out / "stderr.txt"),
@@ -1554,10 +1680,16 @@ def run(
     manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     if post_error is not None:
         raise JobError(f"{post_error} (job exit {code}; manifest kept at {manifest_path})")
-    if timed_out:
+    if launch_error is not None:
+        note = f" (the command could not be started: {launch_error})"
+    elif timed_out:
         note = " (timed out)"
+    elif strict_failed:
+        note = f" (strict lock check failed: {', '.join(manifest['strict_lock_problems'])})"
     elif code == MISMATCH_EXIT:
         note = " (output differs from expect_stdout or expect_sha256)"
+        if stdout_line_endings_differ and all(check["ok"] for check in sums.values()):
+            note = " (stdout differs from expect_stdout only in CRLF/LF line endings)"
     elif exact_ok:
         note = ""
     else:
@@ -1604,6 +1736,17 @@ def main(argv: list[str] | None = None) -> int:
         choices=VALID_DATA_MODES,
         help="how to expose fetched data branches (default from config: symlink)",
     )
+    ap.add_argument(
+        "--timeout-grace-seconds",
+        type=float,
+        help="seconds to wait after SIGTERM before sending SIGKILL on timeout (POSIX)",
+    )
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help=f"exit {STRICT_LOCK_EXIT} when the job exited 0 but no lock file is configured, or the "
+        "Python, its implementation or a locked package version differs from the lock",
+    )
     ap.add_argument("--list", action="store_true", help="list available jobs and exit")
     args = ap.parse_args(argv)
 
@@ -1637,9 +1780,11 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 out,
                 keep_work=args.keep_work,
+                timeout_grace_seconds=args.timeout_grace_seconds,
                 config=cfg,
                 jobs_dir=args.jobs_dir,
                 data_mode=args.data_mode,
+                strict=args.strict,
             )
         except JobError:
             if created_default_out and out.exists() and not any(out.iterdir()):

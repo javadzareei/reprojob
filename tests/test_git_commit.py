@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,7 +18,7 @@ class GitCommitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             root = make_repo(base, {"toy": toy_job()})
-            shutil.rmtree(root / ".git")
+            run_mod._rmtree_force(root / ".git")
             git(root, "init", "-q")
             git(root, "add", "-A")
             out = base / "out"

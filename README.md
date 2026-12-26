@@ -7,6 +7,10 @@
 
 Run a job, get a manifest that proves what ran: hashes of inputs, outputs and environment. Jobs run locally, on a GitHub Actions runner, or offloaded to a free private Kaggle kernel, with no runtime dependencies outside the Python standard library.
 
+![Terminal recording: reprojob runs the smoke job and its manifest shows the exit code, the stdout check and SHA-256 hashes of inputs and results](https://raw.githubusercontent.com/javadzareei/reprojob/main/docs/demo/quickstart.gif)
+
+<sub>A real run of the offline quick start on the repository's synthetic example data. To redraw it after a change, run `vhs docs/demo/quickstart.tape` from the repository root ([VHS](https://github.com/charmbracelet/vhs)).</sub>
+
 ## Why reprojob?
 
 Heavy research scripts and data pipelines frequently outgrow free CI minutes or drift silently across machines. `reprojob` packages each job as a small declarative JSON file and runs it in an isolated working copy with:
@@ -103,6 +107,18 @@ reprojob publish verify examples/dataset
 }
 ```
 
+### Proving a result
+
+Re-verify any local run directory against its `manifest.json`, generate an in-toto v1 statement for GitHub Artifact Attestations, or compare two runs:
+
+```bash
+reprojob verify out/reprojob-smoke
+reprojob attest out/reprojob-smoke
+reprojob diff out/run-a out/run-b
+```
+
+In CI, [compute.yml](examples/workflows/compute.yml) runs your code in one job and signs in a second one, which passes `attestation.predicate.json` and the result files to `actions/attest`, so anyone can later check a downloaded file with `gh attestation verify`. See [Signed provenance and attestations](docs/attestation.md) for the predicate format, redaction flags, and verification steps.
+
 ## CLI Reference
 
 Run `reprojob --version` to print the installed version, or `reprojob <subcommand> --help` for full option help.
@@ -110,8 +126,11 @@ Run `reprojob --version` to print the installed version, or `reprojob <subcomman
 | Command | Flags | Purpose |
 |---|---|---|
 | `reprojob --version` | — | Print the installed `reprojob` version and exit |
-| `reprojob new JOB` | `--description TEXT`, `--path PATH` (repeatable), `--workdir DIR`, `--timeout-minutes N`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a new validated job file without overwriting or following symlinks | | `reprojob new JOB` | `--description TEXT`, `--path PATH` (repeatable), `--workdir DIR`, `--timeout-minutes N`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a new validated job file without overwriting or following symlinks |
-| `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`) |
+| `reprojob new JOB` | `--description TEXT`, `--path PATH` (repeatable), `--workdir DIR`, `--timeout-minutes N`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a new validated job file without overwriting or following symlinks |
+| `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}`, `--timeout-grace-seconds SEC`, `--strict` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`); with `--strict` a run that cannot show it matched `[lock]` exits `4` |
+| `reprojob verify DIR` | `--json`, `--strict` | Verify a local run directory against its `manifest.json` (`results/`, `stdout.txt`, `stderr.txt`, and `inputs` listing) |
+| `reprojob attest DIR` | `--include-host-env`, `--strict`, `--json` | Verify a run directory and write deterministic `attestation.intoto.json` and `attestation.predicate.json` files |
+| `reprojob diff MANIFEST_A MANIFEST_B` | `--json` | Compare what two manifests recorded (exits `0` if results and stdout match, `1` if they differ); it does not read the result files, so run `reprojob verify` on both first |
 | `reprojob fetch JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--remote NAME` | Fetch a job's configured Git data branches by resolved commit SHA and write content inventories under `<data_dir>/.reprojob-inventories/` |
 | `reprojob kaggle build JOB` | `--owner USER` (req), `--out DIR` (req), `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Build a deterministic offline Kaggle kernel folder from committed `HEAD` |
 | `reprojob kaggle submit JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--receipt FILE` | Build and push a private Kaggle kernel and save a submit receipt (default `out/kaggle/receipts/<job>.json`, with a copy per submission beside it) |
@@ -129,6 +148,7 @@ When `--config` is not passed, `reprojob` loads configuration in order: `BUNDLE_
 See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - `jobs_dir`: directory containing `<job>.json` specs (default: `jobs`).
+- `timeout_grace_seconds`: seconds to wait on POSIX after sending `SIGTERM` on timeout before sending `SIGKILL` (default: `5.0`, `0`–`3600`). Can also be overridden per job in `<job>.json` or per run via `--timeout-grace-seconds`.
 - `[lock]`: optional `file`, `python_prefix` (e.g. `"3.12."`), `implementation` (default: `"CPython"`), and `packages` list checked for exact-match enforcement.
   - **Lockfile format**: `[lock].file` must exist on disk when configured (missing lockfiles exit `2`) and parses plain `requirements.lock` / `requirements.txt` lines starting with `<package>==<version>` or `<package>[extras]==<version>` (normalizing names per PEP 503; blank lines, `#` comments, and `--hash=...` continuation lines are ignored). Every package listed in `lock.packages` must have an exact pin in the lockfile to satisfy `matches_lock`; with no `lock.packages`, every pinned package is checked. `lock.packages` without `lock.file` is a config error. `uv.lock`, `poetry.lock`, and PEP 508 environment-marker evaluation are not parsed yet.
 - `[data]`:
@@ -155,6 +175,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - **Job name**: must match `^[a-z0-9][a-z0-9-]{0,40}$`.
 - **`timeout_minutes`**: integer from `1` to `720` (12 hours).
+- **`timeout_grace_seconds`**: optional float/int from `0` to `3600` (default `5.0` from config); on timeout on POSIX, `reprojob` sends `SIGTERM` to the job's process group, waits up to this grace period so the job can flush output, and then sends `SIGKILL`. On Kaggle, set `kaggle.timeout_minutes` higher than `timeout_minutes` plus the grace period so Kaggle does not stop the kernel during the grace period.
 - **`workdir`**: must name a safe relative **directory** inside one of `paths` (not a regular file) and **cannot** be `.` (because `safe_relpath` rejects `.`). If a tool expects to run at the repository root, set `workdir` to a subfolder inside `paths` and change directory to `..`, as shown in [`examples/jobs/unit-tests.json`](examples/jobs/unit-tests.json).
 - **`results_exclude`**: uses Python's `fnmatch.fnmatch` against relative POSIX output paths (so `*` matches across `/` path separators and case sensitivity follows the host OS). Any path declared in `expect_sha256` cannot also match a pattern in `results_exclude` (conflicting specs are rejected with exit `2`).
 - **Kaggle kernel slug and title**: `<slug_prefix>-<job>` (and the generated kernel title) must be `5` to `50` characters.
@@ -193,12 +214,15 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 | Exit code | Meaning |
 |---|---|
 | `0` | Success (all enforced checks passed) |
-| `1` | Verification failure (`kaggle verify`, `publish verify`) or Kaggle/publish runtime error |
-| `2` | Invalid CLI usage, bad job spec or config, missing configured lockfile, symlinked/unsafe inputs, non-empty `--out` directory, or Git error; also a run that failed after the job ended (`post_run_error` in `manifest.json`, which `kaggle collect/verify` report the same way) |
-| `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`); with `kaggle collect/verify --strict`, also when the kernel did not match the lock or exact checks differed without being enforced |
+| `1` | Verification failure (`verify`, `attest`, `kaggle verify`, `publish verify`), `diff` mismatch (results or stdout differ), or Kaggle/publish runtime error |
+| `2` | Invalid CLI usage, bad job spec or config, missing configured lockfile, symlinked/unsafe inputs, non-empty `--out` directory, or Git error; also a run that failed after the job ended (`post_run_error` in `manifest.json`, which `verify`, `attest`, and `kaggle collect/verify` report the same way) or `diff` manifests missing `stdout_sha256` |
+| `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`); with `--strict` on `verify`, `attest`, or `kaggle collect/verify`, also when the lock did not match or exact checks differed without being enforced |
+| `4` | With `reprojob run --strict`: the job exited `0`, but no `lock.file` is configured, `command[0]` is not a Python, the interpreter could not be probed, or the Python prefix, the implementation or a checked package version differs from the lock. `strict_lock_problems` in `manifest.json` lists what differed. The job's own failure, a timeout and `2` come first |
 | `75` | Kaggle kernel is still queued or running (`EX_TEMPFAIL` — run `reprojob kaggle collect` again later) |
-| `124` | Job exceeded `timeout_minutes` (kills the job's process group on POSIX) |
-| *other* | The compute job's own non-zero exit code (or `126`/`127` if `command[0]` cannot be executed); a job killed by signal N exits `128 + N` (for example `137` for `SIGKILL`) and `manifest.json` records N in `signal` |
+| `124` | Job exceeded `timeout_minutes` (on POSIX, sends `SIGTERM` to the job's process group and waits `timeout_grace_seconds` before `SIGKILL`). A job can return `124` itself; `timed_out: true` in `manifest.json` marks a real timeout |
+| `126` | `command[0]` was found but could not be started: no execute permission, not a valid executable (`Exec format error`), or any other reason the system gives except "not found". `launch_error` in `manifest.json` gives the reason; `verify` and `attest` then exit `2`, and `kaggle collect/verify` exit `126` with the reason (`2` if a downloaded manifest says `0`) |
+| `127` | `command[0]` was not found, or the interpreter that its first line names was not found; `launch_error` in `manifest.json` says so, and the commands that read the run treat it as for `126` |
+| *other* | The compute job's own non-zero exit code; a job killed by signal N exits `128 + N` (for example `137` for `SIGKILL`) and `manifest.json` records N in `signal`. A job that returns `126` or `127` itself has `launch_error: null` |
 
 ## Security Notes
 
@@ -216,7 +240,9 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 ## Troubleshooting
 
 - **`matches_lock: false` and `exact_checks_enforced: false`**: Your Python prefix, implementation, or checked package versions differ from `[lock]`. `reprojob` still runs the job and records exact-check outcomes in `manifest.json`, without failing with exit `3`. Inspect `manifest.json["environment"]` to see which version differed.
+- **Exit code `4` (`strict lock check failed: ...`)**: You ran `reprojob run --strict`, and the run cannot show that it used the locked runtime. The words after the colon, also in `manifest.json["strict_lock_problems"]`, say why: `no_lock_file`, `interpreter_unknown` (`command[0]` is a shell, `uv`, `make` or another program that is not a Python, so the job's interpreter cannot be checked; start the command with `{python}` or a Python path), `interpreter_probe_failed`, `python`, `implementation`, `no_checked_packages` or `package:<name>`. The Python version is compared only when `lock.python_prefix` is set.
 - **Exit code `3` (`output differs from expect_stdout or expect_sha256`)**: Your runtime matches the lock (or no lock is configured), so exact checks are enforced. Compare `<out>/stdout.txt` against `expect_stdout` and inspect `manifest.json["expected_sha256"]`.
+  On Windows, a program may write CRLF where Linux writes LF. These are different bytes even if the text looks identical. The example dataset disables Git line-ending conversion so its checksums survive checkout. For your own cross-platform jobs, mark byte-sensitive fixtures with `-text` in `.gitattributes` and make the producing program write the same bytes on each system. If stdout differs only in CRLF/LF line endings, the run reports that explicitly.
 - **`verify: warning: ...` on `reprojob kaggle collect` or `verify`**: The job exited `0`, but the kernel did not match the lock, or `expect_stdout` / `expect_sha256` differed without being enforced. A Kaggle container rarely matches a local lock, so this is a warning by default; pass `--strict` to make it exit `3`.
 - **Exit code `75` on `reprojob kaggle collect`**: Normal — the Kaggle kernel is still `queued`, `running`, or `new_script`. Wait and re-run `collect` later (the [example compute workflow](examples/workflows/compute.yml) collects using the `submit_run_id` of the workflow run that saved the receipt and treats `75` as a non-fatal notice).
 - **`no submit receipt found` or `submit receipt is for commit ...` on `reprojob kaggle collect`**: `collect` refuses unbound or stale runs by default. Re-run `reprojob kaggle submit`, pass `--receipt <file>` / `--expect-bundle <sha>`, or pass `--allow-unbound` explicitly.
@@ -232,6 +258,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 ## Documentation
 
 - [Architecture, schemas, and security invariants](docs/DESIGN.md)
+- [Signed provenance and attestations](docs/attestation.md)
 - [Contributing guide](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Roadmap and good first issues](ROADMAP.md)

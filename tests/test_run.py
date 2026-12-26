@@ -92,6 +92,11 @@ class LoadJobTest(unittest.TestCase):
                 "nocmd": toy_job(command=[]),
                 "longtime": toy_job(timeout_minutes=721),
                 "boolean": toy_job(timeout_minutes=True),
+                "bad_grace_neg": toy_job(timeout_grace_seconds=-1),
+                "bad_grace_bool": toy_job(timeout_grace_seconds=True),
+                "bad_grace_str": toy_job(timeout_grace_seconds="1"),
+                "bad_grace_huge": toy_job(timeout_grace_seconds=3601),
+                "bad_grace_overflow": toy_job(timeout_grace_seconds=10**400),
                 "expect": toy_job(expect_stdout="other/file.txt"),
             }
             for name, spec in cases.items():
@@ -211,6 +216,36 @@ class RunJobTest(unittest.TestCase):
                 "timed_out"
             ]
         )
+
+    def test_stdout_line_endings_are_reported_without_relaxing_exact_checks(self) -> None:
+        command = ["{python}", "-c", "import sys; sys.stdout.buffer.write(b'hello\\r\\n')"]
+        jobs = {
+            "stdout": toy_job(command=command),
+            "with-hash-mismatch": toy_job(command=command, expect_sha256={"toy/missing.txt": "0" * 64}),
+        }
+        root = make_repo(self.tmp, jobs)
+        expected = root / "toy" / "expected.txt"
+        for index, (name, data, code, message) in enumerate(
+            [
+                ("stdout", b"hello\n", run_mod.MISMATCH_EXIT, "only in CRLF/LF line endings"),
+                ("stdout", b"hello\r\n", 0, "exit 0"),
+                ("stdout", b"other\n", run_mod.MISMATCH_EXIT, "output differs from expect_stdout"),
+                (
+                    "with-hash-mismatch",
+                    b"hello\n",
+                    run_mod.MISMATCH_EXIT,
+                    "output differs from expect_stdout",
+                ),
+            ]
+        ):
+            with self.subTest(name=name, expected=data):
+                expected.write_bytes(data)
+                out = self.tmp / f"line-endings-{index}"
+                with mock.patch("builtins.print") as print_output:
+                    self.assertEqual(run_mod.run(name, root, out), code)
+                print_output.assert_called_once()
+                self.assertIn(message, print_output.call_args.args[0])
+                self.assertEqual((out / "stdout.txt").read_bytes(), b"hello\r\n")
 
     def test_a_job_killed_by_a_signal_exits_128_plus_the_signal_number(self) -> None:
         """A signal death is recorded and returned as 128 + N, not as a negative code."""
@@ -804,7 +839,7 @@ class RegressionFixesTest(unittest.TestCase):
         # (f) BUNDLE_INFO.json containing [] does not raise AttributeError
         bundle_root = self.tmp / "binfo"
         shutil.copytree(root, bundle_root)
-        shutil.rmtree(bundle_root / ".git")  # an extracted bundle has no Git checkout
+        run_mod._rmtree_force(bundle_root / ".git")  # an extracted bundle has no Git checkout
         (bundle_root / "BUNDLE_INFO.json").write_text("[]", encoding="utf-8")
         self.assertIsNone(run_mod.git_commit(bundle_root))
         out_bi = self.tmp / "bi"
@@ -1010,6 +1045,274 @@ class RegressionFixesTest(unittest.TestCase):
             manifest["inputs"]["digests"]["toy/sub/input.txt"],
             hashlib.sha256(b"original\n").hexdigest(),
         )
+
+    def test_timeout_sends_sigterm_grace_period_and_flushes_output(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX signals only")
+        trap_script = (
+            "import pathlib, signal, sys, time\n"
+            "def handle(signum, frame):\n"
+            "    sys.stdout.write('trapped-sigterm-flushed\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    sys.stderr.write('stderr-flushed\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    pathlib.Path('flushed.txt').write_text('saved-on-sigterm\\n', encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, handle)\n"
+            "sys.stdout.write('started\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30)\n"
+        )
+        spec = toy_job(command=["{python}", "-c", trap_script], timeout_grace_seconds=5.0)
+        spec.pop("expect_stdout", None)
+        root = make_repo(self.tmp / "proj-sigterm", {"trap": spec})
+        out = self.tmp / "out-trap"
+
+        rc = run_mod.run("trap", root, out, timeout_seconds=1.0)
+
+        self.assertEqual(rc, run_mod.TIMEOUT_EXIT)
+        self.assertIn("trapped-sigterm-flushed", (out / "stdout.txt").read_text(encoding="utf-8"))
+        self.assertIn("stderr-flushed", (out / "stderr.txt").read_text(encoding="utf-8"))
+        self.assertEqual(
+            (out / "results" / "toy" / "sub" / "flushed.txt").read_text(encoding="utf-8"),
+            "saved-on-sigterm\n",
+        )
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["timed_out"])
+        self.assertLess(manifest["wall_seconds"], 3.5)
+
+    def test_timeout_wrapper_shell_grace_period_lets_child_flush(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX signals only")
+        child_script = (
+            "import pathlib, signal, sys, time\n"
+            "def handle(signum, frame):\n"
+            "    time.sleep(0.35)\n"
+            "    sys.stdout.write('wrapper-child-flushed\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    pathlib.Path('checkpoint.txt').write_text('saved-after-shell\\n', encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, handle)\n"
+            "time.sleep(30)\n"
+        )
+        cmd = [
+            "sh",
+            "-c",
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(child_script)}; echo after-shell",
+        ]
+        spec = toy_job(command=cmd, timeout_grace_seconds=5.0)
+        spec.pop("expect_stdout", None)
+        root = make_repo(self.tmp / "proj-shell-grace", {"wrap": spec})
+        out = self.tmp / "out-wrap"
+
+        rc = run_mod.run("wrap", root, out, timeout_seconds=1.0)
+
+        self.assertEqual(rc, run_mod.TIMEOUT_EXIT)
+        self.assertIn("wrapper-child-flushed", (out / "stdout.txt").read_text(encoding="utf-8"))
+        self.assertEqual(
+            (out / "results" / "toy" / "sub" / "checkpoint.txt").read_text(encoding="utf-8"),
+            "saved-after-shell\n",
+        )
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["timed_out"])
+        self.assertGreaterEqual(manifest["wall_seconds"], 1.3)
+        self.assertLess(manifest["wall_seconds"], 4.0)
+
+    def test_timeout_sigkill_after_grace_period_when_sigterm_ignored(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX signals only")
+        pid_file = self.tmp / "ignored.pids"
+        stubborn_script = (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+            "pathlib.Path(os.environ['PID_FILE']).write_text(f'{os.getpid()}\\n{child.pid}\\n')\n"
+            "time.sleep(30)\n"
+        )
+        spec = toy_job(
+            command=["{python}", "-c", stubborn_script],
+            env={"PID_FILE": str(pid_file)},
+            timeout_grace_seconds=0.35,
+        )
+        spec.pop("expect_stdout", None)
+        root = make_repo(self.tmp / "proj-sigkill", {"stubborn": spec})
+        out = self.tmp / "out-stubborn"
+
+        pids: list[int] = []
+        try:
+            rc = run_mod.run("stubborn", root, out, timeout_seconds=1.0)
+            self.assertEqual(rc, run_mod.TIMEOUT_EXIT)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["timed_out"])
+            self.assertGreaterEqual(manifest["wall_seconds"], 1.25)
+            self.assertLess(manifest["wall_seconds"], 4.0)
+            self.assertTrue(pid_file.exists(), "stubborn job did not record PIDs")
+            pids = [int(line) for line in pid_file.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual(len(pids), 2)
+            kill_deadline = time.monotonic() + 2.0
+            while any(_pid_is_alive(pid) for pid in pids) and time.monotonic() < kill_deadline:
+                time.sleep(0.05)
+            for pid in pids:
+                self.assertFalse(_pid_is_alive(pid), f"process {pid} still alive after grace period")
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def test_stop_timed_out_signal_sequence_and_zero_grace(self) -> None:
+        proc = mock.MagicMock()
+        proc.pid = 4242
+        sigterm = getattr(signal, "SIGTERM", 15)
+        sigkill = getattr(signal, "SIGKILL", 9)
+
+        probes: list[Exception | None] = []
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            del pgid
+            if sig == 0:
+                res = probes.pop(0) if probes else ProcessLookupError()
+                if isinstance(res, Exception):
+                    raise res
+
+        with (
+            mock.patch.object(run_mod.os, "name", "posix"),
+            mock.patch.object(run_mod.os, "killpg", side_effect=fake_killpg, create=True) as killpg,
+            mock.patch.object(run_mod.signal, "SIGTERM", sigterm, create=True),
+            mock.patch.object(run_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            probes[:] = [ProcessLookupError()]
+            run_mod._stop_timed_out(proc, 1.5)
+            self.assertEqual(
+                killpg.call_args_list,
+                [mock.call(4242, sigterm), mock.call(4242, 0), mock.call(4242, sigkill)],
+            )
+            self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=1.5), mock.call()])
+
+            killpg.reset_mock()
+            proc.reset_mock()
+            probes[:] = [None, ProcessLookupError()]
+            with mock.patch.object(run_mod.time, "sleep") as sleep_mock:
+                run_mod._stop_timed_out(proc, 1.5)
+            self.assertEqual(
+                killpg.call_args_list,
+                [
+                    mock.call(4242, sigterm),
+                    mock.call(4242, 0),
+                    mock.call(4242, 0),
+                    mock.call(4242, sigkill),
+                ],
+            )
+            sleep_mock.assert_called_once_with(0.05)
+
+            killpg.reset_mock()
+            proc.reset_mock()
+            proc.wait.side_effect = [subprocess.TimeoutExpired("cmd", 0.5), None]
+            with mock.patch.object(run_mod.time, "monotonic", side_effect=[100.0, 100.6]):
+                run_mod._stop_timed_out(proc, 0.5)
+            self.assertEqual(killpg.call_args_list, [mock.call(4242, sigterm), mock.call(4242, sigkill)])
+            self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=0.5), mock.call()])
+
+            killpg.reset_mock()
+            proc.reset_mock()
+            proc.wait.side_effect = None
+            run_mod._stop_timed_out(proc, 0.0)
+            self.assertEqual(killpg.call_args_list, [mock.call(4242, sigkill)])
+            self.assertEqual(proc.wait.call_args_list, [mock.call()])
+
+            proc.reset_mock()
+            with mock.patch.object(run_mod.os, "killpg", side_effect=OSError("no pg"), create=True):
+                run_mod._stop_timed_out(proc, 0.5)
+            proc.terminate.assert_called_once_with()
+            proc.kill.assert_called_once_with()
+
+            proc.reset_mock()
+            with mock.patch.object(run_mod.os, "killpg", side_effect=ProcessLookupError, create=True):
+                run_mod._stop_timed_out(proc, 0.5)
+            proc.terminate.assert_not_called()
+            proc.kill.assert_not_called()
+
+        proc.reset_mock()
+        with mock.patch.object(run_mod.os, "name", "nt"):
+            run_mod._stop_timed_out(proc, 1.5)
+        proc.terminate.assert_not_called()
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with()
+
+    def test_timeout_grace_precedence_and_cli_validation(self) -> None:
+        job_default = toy_job()
+        job_default.pop("expect_stdout", None)
+        job_spec = toy_job(timeout_grace_seconds=2.0)
+        job_spec.pop("expect_stdout", None)
+        root = make_repo(
+            self.tmp / "proj-grace",
+            {"fromcfg": job_default, "fromspec": job_spec},
+            config_toml="timeout_grace_seconds = 3.0\n",
+        )
+
+        seen: list[float] = []
+
+        def fake_execute(
+            cmd: list[str],
+            cwd: Path,
+            env: dict[str, str],
+            out: Path,
+            timeout: float,
+            max_log_bytes: int,
+            *,
+            timeout_grace_seconds: float = run_mod.DEFAULT_TIMEOUT_GRACE_SECONDS,
+        ) -> tuple[int, bool, bool, str | None, str | None]:
+            del cmd, cwd, env, timeout, max_log_bytes
+            seen.append(timeout_grace_seconds)
+            (out / "stdout.txt").write_text("", encoding="utf-8")
+            (out / "stderr.txt").write_text("", encoding="utf-8")
+            return 0, False, False, None, None
+
+        with mock.patch.object(run_mod, "_execute", side_effect=fake_execute):
+            self.assertEqual(run_mod.run("fromcfg", root, self.tmp / "out-cfg"), 0)
+            self.assertEqual(run_mod.run("fromspec", root, self.tmp / "out-spec"), 0)
+            self.assertEqual(
+                run_mod.run("fromspec", root, self.tmp / "out-arg", timeout_grace_seconds=0.75),
+                0,
+            )
+            self.assertEqual(
+                run_mod.main(
+                    [
+                        "fromspec",
+                        "--root",
+                        str(root),
+                        "--out",
+                        str(self.tmp / "out-cli"),
+                        "--timeout-grace-seconds",
+                        "0.5",
+                    ]
+                ),
+                0,
+            )
+
+        self.assertEqual(seen, [3.0, 2.0, 0.75, 0.5])
+        for bad_arg in ("-1", "1" + "0" * 400):
+            self.assertEqual(
+                run_mod.main(
+                    [
+                        "fromspec",
+                        "--root",
+                        str(root),
+                        "--out",
+                        str(self.tmp / f"out-bad-{len(bad_arg)}"),
+                        "--timeout-grace-seconds",
+                        bad_arg,
+                    ]
+                ),
+                2,
+            )
+
+
+def test_parse_job_bytes_timeout_grace_seconds():
+    spec = toy_job(timeout_grace_seconds=0)
+    parsed, _ = run_mod.parse_job_bytes("job", json.dumps(spec).encode())
+    assert parsed["timeout_grace_seconds"] == 0.0
+    assert type(parsed["timeout_grace_seconds"]) is float
 
 
 def test_parse_job_bytes_lock_packages_uses_project_lock_file():

@@ -30,3 +30,16 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#68](https://github.com/javadzareei/reprojob/pull/68) Record empty directory changes in job manifests
 - [@Margish-sojitra](https://github.com/Margish-sojitra)
   - [#72](https://github.com/javadzareei/reprojob/pull/72) Translate missing huggingface\_hub and publish SDK errors (\#63)
+  - [#75](https://github.com/javadzareei/reprojob/pull/75) Add reprojob verify, attest, diff, and workflow attestation support
+  - [#86](https://github.com/javadzareei/reprojob/pull/86) Send SIGTERM with grace period before SIGKILL on timeout (\#11)
+- [@kukirin-ui](https://github.com/kukirin-ui)
+  - [#54](https://github.com/javadzareei/reprojob/pull/54) ci: move GitHub Actions off deprecated Node.js 20
+- [@D-sp-wq](https://github.com/D-sp-wq)
+  - [#93](https://github.com/javadzareei/reprojob/pull/93) test: remove read-only Git files on Windows
+- [@AnandPandey](https://github.com/AnandPandey)
+  - [#92](https://github.com/javadzareei/reprojob/pull/92) ci: install the built wheel and sdist in fresh environments and run the CLI
+- [@KaranDev316](https://github.com/KaranDev316)
+  - [#100](https://github.com/javadzareei/reprojob/pull/100) Test the message for every configuration mistake
+  - [#101](https://github.com/javadzareei/reprojob/pull/101) Test the message for every damaged run folder
+  - [#102](https://github.com/javadzareei/reprojob/pull/102) Preserve example dataset bytes across Git checkout settings
+  - [#104](https://github.com/javadzareei/reprojob/pull/104) Explain CRLF-only stdout mismatches

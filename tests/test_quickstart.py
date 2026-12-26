@@ -13,6 +13,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from reprojob import run as run_mod
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -21,7 +23,7 @@ class QuickstartTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
+        self.addCleanup(run_mod._rmtree_force, self.tmp)
 
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

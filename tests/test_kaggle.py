@@ -70,7 +70,7 @@ class KaggleJobTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
+        self.addCleanup(run_mod._rmtree_force, self.tmp)
         self.root = make_repo(self.tmp, {"toy": toy_job(kaggle={"timeout_minutes": 5})})
 
     def test_kernel_folder_meets_the_cli_rules(self) -> None:
