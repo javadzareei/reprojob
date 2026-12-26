@@ -56,6 +56,16 @@ def _repo_relpath(root: Path, word: str) -> str | None:
     return rel
 
 
+def _from_root(root: Path, word: str) -> str:
+    """An absolute *word* inside *root* as a path relative to it; any other word unchanged."""
+    if not word.startswith("/") or "\x00" in word:
+        return word
+    try:
+        return Path(os.path.normpath(word)).relative_to(root).as_posix()
+    except ValueError:
+        return word
+
+
 def _check_path(root: Path, value: str) -> str:
     """Normalize a ``--path`` and check that it exists inside *root* without symlinks."""
     rel = safe_relpath(value.rstrip("/") or value, "--path")
@@ -124,8 +134,8 @@ def _fit_command(
     for i, word in enumerate(out):
         if word == "{python}":
             continue
-        rel = _repo_relpath(root, word)
-        in_workdir = _repo_relpath(root, f"{workdir}/{word}")
+        rel = _repo_relpath(root, _from_root(root, word))
+        in_workdir = None if Path(word).is_absolute() else _repo_relpath(root, f"{workdir}/{word}")
         if rel is not None and in_workdir is not None and rel != in_workdir:
             raise _Usage(
                 f"{word} names both {rel} and {in_workdir}; write the command as it runs "
@@ -211,7 +221,12 @@ def _write_new_file(root: Path, jobs_dir: Path, filename: str, raw: bytes) -> Pa
     except OSError as exc:
         raise JobError(f"cannot create {target}: {exc.strerror or exc}") from None
     try:
-        with os.fdopen(file_fd, "wb") as handle:
+        handle = os.fdopen(file_fd, "wb")
+    except OSError:
+        os.close(file_fd)
+        raise
+    try:
+        with handle:
             handle.write(raw)
     except OSError as exc:
         # Leave no partial job file behind; the next `reprojob new` would refuse it.

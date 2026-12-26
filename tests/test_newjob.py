@@ -347,3 +347,15 @@ def test_new_removes_a_partial_file_when_the_write_fails(tmp_path, monkeypatch, 
     assert newjob.main(_argv(root)) == 2
     assert "No space left on device" in capsys.readouterr().err
     assert not (root / "jobs" / "train.json").exists()
+
+
+def test_new_treats_absolute_repository_paths_like_relative_ones(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    (root / "other.py").write_text("print(1)\n", encoding="utf-8")
+    inside = ["train", "--root", str(root), "--path", "src", "--print", "--"]
+    assert newjob.main([*inside, "python", str(root / "src" / "train.py")]) == 0
+    assert json.loads(capsys.readouterr().out)["command"] == ["{python}", "train.py"]
+    assert newjob.main([*inside, "python", str(root / "other.py")]) == 2
+    assert "other.py is in the command but not inside any path" in capsys.readouterr().err
+    assert newjob.main([*inside, "/usr/bin/env", "true"]) == 0
+    assert json.loads(capsys.readouterr().out)["command"] == ["/usr/bin/env", "true"]
