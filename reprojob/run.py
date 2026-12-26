@@ -510,6 +510,13 @@ def list_all_files(tree: Path) -> set[str]:
     return out
 
 
+def _default_file_mode() -> int:
+    """Return 0666 with the process umask applied: the mode a plain open() gives."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def skipped_new_files(tree: Path, existing: set[str]) -> list[str]:
     """Return new regular files under ``SKIP_DIRS`` that the result snapshot leaves out.
 
@@ -532,7 +539,9 @@ def skipped_new_files(tree: Path, existing: set[str]) -> list[str]:
             rel = p.relative_to(tree).as_posix()
             if rel in existing:
                 continue
-            if any(part in SKIP_DIRS for part in Path(rel).parts):
+            # Folders only: a file whose own name is a skipped folder's name
+            # (a file called .ruff_cache) is a normal result, not skipped.
+            if any(part in SKIP_DIRS for part in Path(rel).parts[:-1]):
                 out.append(rel)
     return sorted(out)
 
@@ -1768,6 +1777,9 @@ def run(
     fd, tmp_name = tempfile.mkstemp(prefix=f".{manifest_path.stem}-", dir=manifest_path.parent)
     tmp_path = Path(tmp_name)
     try:
+        # mkstemp gives 0600; a manifest written by a plain open() would be
+        # 0666 & ~umask, so restore that mode before the atomic replace.
+        manifest_path.parent.joinpath(tmp_path.name).chmod(_default_file_mode())
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
         os.replace(tmp_path, manifest_path)
