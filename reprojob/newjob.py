@@ -14,30 +14,143 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
-from .config import ConfigError, load_config, validate_relpath
-from .run import JOB_NAME, JobError, parse_job_bytes
+from .config import ConfigError, load_config
+from .run import (
+    JOB_NAME,
+    JobError,
+    _check_no_symlinks,
+    parse_job_bytes,
+    resolve_jobs_dir,
+    safe_relpath,
+)
 
-_ROOT_MARKERS = (".git", "reprojob.toml", "reprojob.json", "pyproject.toml")
-
-
-def _find_root(start: Path) -> Path:
-    """Walk up from *start* to the repository root, if one is marked."""
-    start = start.resolve()
-    for candidate in (start, *start.parents):
-        if any((candidate / marker).exists() for marker in _ROOT_MARKERS):
-            return candidate
-    return start
+_PYTHON_WORDS = frozenset({"python", "python3"})
 
 
-def _default_workdir(root: Path, paths: list[str]) -> str | None:
-    """The path closest to the repository root that is a directory."""
-    directories = [p for p in paths if (root / p).is_dir()]
-    if not directories:
+class _Usage(JobError):
+    """A problem with the command line that writes nothing."""
+
+
+def _inside(rel: str, base: str) -> bool:
+    return rel == base or rel.startswith(base.rstrip("/") + "/")
+
+
+def _repo_relpath(root: Path, word: str) -> str | None:
+    """*word* as a normalized path of an existing file or folder in *root*, else ``None``."""
+    try:
+        rel = safe_relpath(word, "command")
+    except JobError:
         return None
-    return min(directories, key=lambda p: (len(Path(p).parts), paths.index(p)))
+    candidate = root / rel
+    if not candidate.exists() or candidate.is_symlink():
+        return None
+    try:
+        candidate.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return rel
+
+
+def _check_path(root: Path, value: str) -> str:
+    """Normalize a ``--path`` and check that it exists inside *root* without symlinks."""
+    rel = safe_relpath(value.rstrip("/") or value, "--path")
+    _check_no_symlinks(root, rel)
+    target = root / rel
+    if not target.exists():
+        raise JobError(f"--path {value!r} does not exist under {root}")
+    try:
+        target.resolve().relative_to(root.resolve())
+    except ValueError:
+        raise JobError(f"--path {value!r} is outside {root}") from None
+    return rel
+
+
+def _paths_from_command(root: Path, command: list[str]) -> tuple[list[str], list[str]]:
+    """Folders of the repository files named in *command*, and a note for each."""
+    paths: list[str] = []
+    notes: list[str] = []
+    for word in command:
+        rel = _repo_relpath(root, word)
+        if rel is None or not (root / rel).is_file():
+            continue
+        parent = Path(rel).parent.as_posix()
+        if parent == ".":
+            raise _Usage(
+                f"{rel} is at the top of the repository, and a job runs inside one of its "
+                "paths; pass --path with the folder to copy and --workdir"
+            )
+        if parent not in paths:
+            paths.append(parent)
+            notes.append(f"No --path given: using {parent} (it holds {rel} from the command)")
+    if not paths:
+        raise _Usage(
+            "no --path given, and no file of the repository was found in the command; "
+            "pass --path for each file or folder the job needs"
+        )
+    return paths, notes
+
+
+def _default_workdir(root: Path, paths: list[str]) -> str:
+    """The folder among *paths* that is closest to the repository root."""
+    folders = [p for p in paths if (root / p).is_dir()]
+    if not folders:
+        raise _Usage(
+            "none of the paths is a folder to run in; add --path with a folder, "
+            "or pass --workdir inside one of the paths"
+        )
+    return min(folders, key=lambda p: (len(Path(p).parts), paths.index(p)))
+
+
+def _fit_command(
+    root: Path, command: list[str], paths: list[str], workdir: str
+) -> tuple[list[str], list[str]]:
+    """Turn a leading Python into ``{python}`` and make repository paths fit *workdir*.
+
+    The command is written as if it ran from the repository root; the job runs in *workdir*,
+    so a word that names a file or folder inside one of the paths is rewritten relative to
+    it (``src/train.py`` becomes ``train.py`` in ``src``). A word that names a file of the
+    repository outside every path is refused, because the job would not see it; a folder
+    outside every path is left as it is.
+    """
+    out = list(command)
+    notes: list[str] = []
+    if out and out[0] in _PYTHON_WORDS:
+        out[0] = "{python}"
+    for i, word in enumerate(out):
+        if word == "{python}":
+            continue
+        if (root / workdir / word).exists() and _repo_relpath(root, f"{workdir}/{word}"):
+            continue  # already relative to the workdir
+        rel = _repo_relpath(root, word)
+        if rel is None:
+            continue
+        if not any(_inside(rel, p) for p in paths):
+            if (root / rel).is_dir():
+                continue  # e.g. an output folder; the job makes its own
+            raise _Usage(
+                f"{rel} is in the command but not inside any path, so the job would not "
+                "see it; add a --path that holds it"
+            )
+        fitted = os.path.relpath(rel, workdir).replace(os.sep, "/")
+        if fitted != word:
+            out[i] = fitted
+            notes.append(f"In the command, {word} becomes {fitted} (the job runs in {workdir})")
+    return out, notes
+
+
+def _run_hint(name: str, args: argparse.Namespace) -> str:
+    parts = ["reprojob", "run"]
+    if args.root is not None:
+        parts += ["--root", shlex.quote(str(args.root))]
+    if args.jobs_dir is not None:
+        parts += ["--jobs-dir", shlex.quote(str(args.jobs_dir))]
+    if args.config is not None:
+        parts += ["--config", shlex.quote(str(args.config))]
+    return " ".join([*parts, name])
 
 
 def _symlink_between(root: Path, jobs_dir: Path) -> Path | None:
@@ -91,17 +204,11 @@ def _write_new_file(root: Path, jobs_dir: Path, filename: str, raw: bytes) -> Pa
     return target
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if "--" in argv:
-        split = argv.index("--")
-        option_argv, command = argv[:split], argv[split + 1 :]
-    else:
-        option_argv, command = argv, []
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="reprojob new",
-        description="Write a new job file, e.g. reprojob new train --path src "
-        "-- python src/train.py",
+        description="Write a new job file from a command line, e.g. "
+        "reprojob new train --path src -- python src/train.py",
     )
     ap.add_argument("name", help="job name; writes <jobs-dir>/<name>.json")
     ap.add_argument("--description", help="job description (default: from the name)")
@@ -110,52 +217,106 @@ def main(argv: list[str] | None = None) -> int:
         dest="paths",
         action="append",
         metavar="PATH",
-        help="input path inside the repository; repeatable",
+        help="input file or folder inside the repository; repeatable (default: the folders "
+        "of the repository files named in the command)",
     )
-    ap.add_argument("--workdir", help="working directory inside one of the paths")
-    ap.add_argument("--timeout-minutes", type=int, default=60)
-    ap.add_argument("--root", help="repository root (default: discovered from cwd)")
-    ap.add_argument("--jobs-dir", help="jobs directory inside the root (default: config)")
-    ap.add_argument("--config", help="config file path")
-    args = ap.parse_args(option_argv)
+    ap.add_argument(
+        "--workdir",
+        help="folder to run in, inside one of the paths (default: the path closest to the root)",
+    )
+    ap.add_argument(
+        "--timeout",
+        "--timeout-minutes",
+        dest="timeout",
+        type=int,
+        default=60,
+        metavar="MINUTES",
+        help="timeout in minutes, 1 to 720 (default: 60)",
+    )
+    ap.add_argument(
+        "--print",
+        dest="print_only",
+        action="store_true",
+        help="write the job file to standard output instead of the jobs directory",
+    )
+    ap.add_argument(
+        "--root", type=Path, help="repository or bundle root (default: current directory)"
+    )
+    ap.add_argument("--jobs-dir", type=Path, help="jobs directory (default: from the config)")
+    ap.add_argument("--config", type=Path, help="path to reprojob config file")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--" in argv:
+        split = argv.index("--")
+        option_argv, command = argv[:split], argv[split + 1 :]
+    else:
+        option_argv, command = argv, []
+    args = _parser().parse_args(option_argv)
+    notes: list[str] = []
     try:
         if not JOB_NAME.fullmatch(args.name):
-            raise JobError(f"invalid job name: {args.name!r}")
+            raise JobError(
+                f"invalid job name {args.name!r}: lower-case letters, digits and '-' only"
+            )
         if not command:
             raise JobError("no command given; put it after --, e.g. -- python train.py")
-        root = _find_root(Path(args.root) if args.root else Path.cwd())
+        root = (args.root if args.root is not None else Path.cwd()).resolve()
         if not root.is_dir():
             raise JobError(f"root is not a directory: {root}")
         cfg = load_config(root, args.config)
-        jobs_dir = root / validate_relpath(args.jobs_dir or cfg.jobs_dir, "jobs_dir")
-        paths = list(dict.fromkeys(args.paths or []))
-        workdir = args.workdir
-        if not paths and workdir:
-            paths = [workdir]
-        if not paths:
-            raise JobError("at least one --path is needed")
-        if workdir is None:
+        jobs_dir = resolve_jobs_dir(root, cfg, args.jobs_dir)
+        try:
+            jobs_rel = Path(os.path.normpath(jobs_dir.absolute())).relative_to(root)
+        except ValueError:
+            raise JobError(f"jobs directory {jobs_dir} is outside {root}") from None
+        jobs_dir = root / jobs_rel
+        if jobs_dir.exists() and not jobs_dir.is_dir():
+            raise JobError(f"jobs directory {jobs_dir} is not a directory")
+
+        if args.paths:
+            paths = list(dict.fromkeys(_check_path(root, p) for p in args.paths))
+        elif args.workdir:
+            paths = [_check_path(root, args.workdir)]
+        else:
+            paths, found = _paths_from_command(root, command)
+            paths = [_check_path(root, p) for p in paths]
+            notes += found
+        if args.workdir:
+            workdir = safe_relpath(args.workdir.rstrip("/") or args.workdir, "--workdir")
+            if not any(_inside(workdir, p) for p in paths):
+                raise JobError(f"--workdir {args.workdir!r} is not inside one of the paths")
+            if not (root / workdir).is_dir() or (root / workdir).is_symlink():
+                raise JobError(f"--workdir {args.workdir!r} is not a folder under {root}")
+        else:
             workdir = _default_workdir(root, paths)
-            if workdir is None:
-                raise JobError(
-                    "no --path is a directory to run in; pass --workdir "
-                    "inside one of the paths"
-                )
+        command, fitted = _fit_command(root, command, paths, workdir)
+        notes += fitted
+
         spec = {
             "description": args.description or f"Run the {args.name} job",
             "paths": paths,
             "workdir": workdir,
             "command": command,
-            "timeout_minutes": args.timeout_minutes,
+            "timeout_minutes": args.timeout,
         }
         raw = (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         target = jobs_dir / f"{args.name}.json"
         # Validate exactly as `reprojob run` would, before writing anything.
         parse_job_bytes(args.name, raw, source=str(target), config=cfg)
+        if args.print_only:
+            for note in notes:
+                print(note, file=sys.stderr)
+            sys.stdout.write(raw.decode("utf-8"))
+            return 0
         written = _write_new_file(root, jobs_dir, target.name, raw)
     except (JobError, ConfigError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"wrote {written}")
-    print(f"run it with: reprojob run {args.name}")
+    for note in notes:
+        print(note)
+    print(f"Wrote {written.relative_to(root).as_posix()}")
+    print(f"Run it:  {_run_hint(args.name, args)}")
     return 0

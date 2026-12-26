@@ -34,6 +34,7 @@ def _argv(root: Path, *extra: str) -> list[str]:
 
 def test_new_writes_a_job_that_round_trips(tmp_path, capsys):
     root = _repo(tmp_path)
+    (root / "src" / "train.py").write_text("print('hi')\n", encoding="utf-8")
     assert newjob.main(_argv(root, "--description", "Train", "--timeout-minutes", "30")) == 0
     target = root / "jobs" / "train.json"
     spec = json.loads(target.read_text(encoding="utf-8"))
@@ -41,25 +42,33 @@ def test_new_writes_a_job_that_round_trips(tmp_path, capsys):
         "description": "Train",
         "paths": ["src", "data/train.csv"],
         "workdir": "src",
-        "command": ["python", "src/train.py"],
+        "command": ["{python}", "train.py"],
         "timeout_minutes": 30,
     }
-    job = parse_job_bytes("train", target.read_bytes(), source=str(target))
-    assert job.command == ["python", "src/train.py"]
+    parsed, _ = parse_job_bytes("train", target.read_bytes(), source=str(target))
+    assert parsed["command"] == ["{python}", "train.py"]
     out = capsys.readouterr().out
-    assert "wrote" in out and "reprojob run train" in out
+    assert "Wrote jobs/train.json" in out
+    assert "src/train.py becomes train.py" in out
+    assert f"reprojob run --root {root} train" in out
 
 
-def test_new_defaults_and_cli_dispatch(tmp_path, monkeypatch):
+def test_new_defaults_and_cli_dispatch(tmp_path, monkeypatch, capsys):
     root = _repo(tmp_path)
-    (root / ".git").mkdir()
-    monkeypatch.chdir(root / "src")
-    argv = ["new", "train", "--path", "src", "--", "python", "train.py"]
+    (root / "src" / "train.py").write_text("print('hi')\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    argv = ["new", "train", "--path", "src/", "--", "python3", "src/train.py"]
     assert cli.main(argv) == 0
-    spec = json.loads((root / "jobs" / "train.json").read_text(encoding="utf-8"))
+    raw = (root / "jobs" / "train.json").read_text(encoding="utf-8")
+    spec = json.loads(raw)
     assert spec["description"] == "Run the train job"
+    assert spec["paths"] == ["src"]
     assert spec["workdir"] == "src"
+    assert spec["command"] == ["{python}", "train.py"]
     assert spec["timeout_minutes"] == 60
+    assert list(spec) == ["description", "paths", "workdir", "command", "timeout_minutes"]
+    assert raw.endswith("}\n")
+    assert "Run it:  reprojob run train" in capsys.readouterr().out
 
 
 def test_new_refuses_to_overwrite(tmp_path):
@@ -140,3 +149,140 @@ def test_new_refuses_symlink_at_target(tmp_path):
         pytest.skip("symlinks are not available here")
     assert newjob.main(_argv(root)) == 2
     assert outside.read_text(encoding="utf-8") == "{}"
+
+
+def _train_repo(tmp_path: Path) -> Path:
+    """A small repository whose script reads its data and writes a result."""
+    root = _repo(tmp_path)
+    (root / "src" / "train.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "seed = int(sys.argv[sys.argv.index('--seed') + 1])\n"
+        "rows = Path(sys.argv[sys.argv.index('--data') + 1]).read_text().splitlines()\n"
+        "Path('results').mkdir(exist_ok=True)\n"
+        "Path('results/score.txt').write_text(f'{seed} {len(rows)}\\n')\n"
+        "print('trained', seed, len(rows))\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_new_then_run_end_to_end(tmp_path, monkeypatch, capsys):
+    root = _train_repo(tmp_path)
+    monkeypatch.chdir(root)
+    argv = [
+        "new", "train", "--path", "src", "--path", "data/train.csv", "--timeout", "30",
+        "--", "python", "src/train.py", "--seed", "7", "--data", "data/train.csv",
+    ]  # fmt: skip
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "Wrote jobs/train.json" in out
+    assert "Run it:  reprojob run train" in out
+    spec = json.loads((root / "jobs" / "train.json").read_text(encoding="utf-8"))
+    assert spec["command"] == [
+        "{python}", "train.py", "--seed", "7", "--data", "../data/train.csv",
+    ]  # fmt: skip
+    assert spec["timeout_minutes"] == 30
+    assert cli.main(["run", "train", "--out", str(tmp_path / "out")]) == 0
+    assert (tmp_path / "out" / "stdout.txt").read_text(encoding="utf-8") == "trained 7 1\n"
+
+
+def test_new_finds_the_path_in_the_command(tmp_path, monkeypatch, capsys):
+    root = _train_repo(tmp_path)
+    monkeypatch.chdir(root)
+    argv = ["new", "train", "--", "python", "src/train.py", "--seed", "1", "--data", "x.csv"]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "No --path given: using src" in out
+    spec = json.loads((root / "jobs" / "train.json").read_text(encoding="utf-8"))
+    assert spec["paths"] == ["src"]
+    assert spec["command"][:2] == ["{python}", "train.py"]
+
+
+def test_new_without_a_usable_path_asks_for_one(tmp_path, monkeypatch, capsys):
+    root = _repo(tmp_path)
+    monkeypatch.chdir(root)
+    assert cli.main(["new", "train", "--", "python", "-c", "print(1)"]) == 2
+    assert "pass --path" in capsys.readouterr().err
+    (root / "train.py").write_text("print(1)\n", encoding="utf-8")
+    assert cli.main(["new", "train", "--", "python", "train.py"]) == 2
+    assert "top of the repository" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--path", "nope", "--workdir", "nope"], "does not exist"),
+        (["--path", "data/train.csv", "--workdir", "data/train.csv"], "not a folder"),
+        (["--path", "/etc"], "not a relative path"),
+        (["--path", "../outside"], "leaves the repository"),
+    ],
+)
+def test_new_refuses_bad_paths(tmp_path, capsys, extra, message):
+    root = _train_repo(tmp_path)
+    (tmp_path.parent / "outside").mkdir(exist_ok=True)
+    argv = ["train", "--root", str(root), *extra, "--", "python", "-c", "print(1)"]
+    assert newjob.main(argv) == 2
+    assert message in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+def test_new_refuses_a_script_outside_every_path(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["train", "--root", str(root), "--path", "data", "--", "python", "src/train.py"]
+    assert newjob.main(argv) == 2
+    assert "not inside any path" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+def test_new_refuses_a_symlink_inside_an_input_path(tmp_path, capsys):
+    root = _train_repo(tmp_path / "repo")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _symlink(root / "src" / "linked", outside)
+    assert newjob.main(_argv(root)) == 2
+    assert "symlink in input path" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+@pytest.mark.parametrize("name", ["Train", "my_job", "x.y", "a" * 42, ""])
+def test_new_refuses_bad_job_names(tmp_path, capsys, name):
+    root = _train_repo(tmp_path)
+    assert newjob.main([name, "--root", str(root), "--path", "src", "--", "true"]) == 2
+    assert "invalid job name" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+def test_new_print_writes_nothing(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    assert newjob.main(_argv(root, "--print")) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["command"] == ["{python}", "train.py"]
+    assert captured.out.endswith("}\n")
+    assert "becomes train.py" in captured.err
+    assert not (root / "jobs").exists()
+
+
+def test_new_root_is_the_current_directory_as_for_run(tmp_path):
+    outer = _train_repo(tmp_path)
+    (outer / ".git").mkdir()
+    nested = _train_repo(outer / "nested")
+    assert newjob.main(_argv(nested)) == 0
+    assert (nested / "jobs" / "train.json").is_file()
+    assert not (outer / "jobs").exists()
+
+
+def test_new_config_file_and_jobs_dir_errors(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    config = tmp_path / "cfg.toml"
+    config.write_text('jobs_dir = "compute/jobs"\n', encoding="utf-8")
+    assert newjob.main(_argv(root, "--config", str(config))) == 0
+    assert (root / "compute" / "jobs" / "train.json").is_file()
+    (root / "afile").write_text("x\n", encoding="utf-8")
+    assert newjob.main(_argv(root, "--jobs-dir", "afile")) == 2
+    assert "is not a directory" in capsys.readouterr().err
+    for outside in (str(tmp_path.parent), "../escaped", "jobs/../../escaped"):
+        assert newjob.main(_argv(root, "--jobs-dir", outside)) == 2
+        assert "is outside" in capsys.readouterr().err
+    assert not (tmp_path.parent / "escaped").exists()
