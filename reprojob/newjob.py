@@ -60,8 +60,12 @@ def _from_root(root: Path, word: str) -> str:
     """An absolute *word* inside *root* as a path relative to it; any other word unchanged."""
     if not word.startswith("/") or "\x00" in word:
         return word
+    path = Path(os.path.normpath(word))
+    with contextlib.suppress(OSError, ValueError):
+        # The root is resolved, so a path that reaches it through a link needs the same.
+        path = path.parent.resolve() / path.name
     try:
-        return Path(os.path.normpath(word)).relative_to(root).as_posix()
+        return path.relative_to(root).as_posix()
     except ValueError:
         return word
 
@@ -85,7 +89,7 @@ def _paths_from_command(root: Path, command: list[str]) -> tuple[list[str], list
     paths: list[str] = []
     notes: list[str] = []
     for word in command:
-        rel = _repo_relpath(root, word)
+        rel = _repo_relpath(root, _from_root(root, word))
         if rel is None or not (root / rel).is_file():
             continue
         parent = Path(rel).parent.as_posix()
@@ -131,6 +135,11 @@ def _fit_command(
     notes: list[str] = []
     if out and out[0] in _PYTHON_WORDS:
         out[0] = "{python}"
+    if out and out[0] == "{python}" and "-m" in out[1:]:
+        notes.append(
+            f"The module after -m is looked up from {workdir}, where the job runs; "
+            "it is not rewritten"
+        )
     for i, word in enumerate(out):
         if word == "{python}":
             continue
@@ -295,6 +304,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         if not command:
             raise JobError("no command given; put it after --, e.g. -- python train.py")
+        for word in command:
+            try:
+                word.encode("utf-8")
+            except UnicodeEncodeError:
+                raise JobError(
+                    f"command word {word!r} is not valid UTF-8, so it cannot go into a job file"
+                ) from None
         root = (args.root if args.root is not None else Path.cwd()).resolve()
         if not root.is_dir():
             raise JobError(f"root is not a directory: {root}")

@@ -359,3 +359,41 @@ def test_new_treats_absolute_repository_paths_like_relative_ones(tmp_path, capsy
     assert "other.py is in the command but not inside any path" in capsys.readouterr().err
     assert newjob.main([*inside, "/usr/bin/env", "true"]) == 0
     assert json.loads(capsys.readouterr().out)["command"] == ["/usr/bin/env", "true"]
+
+
+def test_new_fits_absolute_paths_that_reach_the_root_through_a_link(tmp_path, capsys):
+    real = _train_repo(tmp_path / "repo")
+    link = tmp_path / "link"
+    _symlink(link, real)
+    script = str(link / "src" / "train.py")
+    argv = ["link1", "--root", str(link), "--path", "src", "--print", "--", "python", script]
+    assert newjob.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["command"] == ["{python}", "train.py"]
+    argv = ["link2", "--root", str(link), "--print", "--", "python", script]
+    assert newjob.main(argv) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["paths"] == ["src"]
+
+
+def test_new_finds_the_path_from_an_absolute_word(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["abs", "--root", str(root), "--print", "--", "python", str(root / "src" / "train.py")]
+    assert newjob.main(argv) == 0
+    spec = json.loads(capsys.readouterr().out)
+    assert spec["paths"] == ["src"]
+    assert spec["command"] == ["{python}", "train.py"]
+
+
+def test_new_refuses_a_word_that_is_not_utf8(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["bad", "--root", str(root), "--path", "src", "--", "python", "\udcff"]
+    assert newjob.main(argv) == 2
+    assert "not valid UTF-8" in capsys.readouterr().err
+    assert not (root / "jobs").exists()
+
+
+def test_new_notes_that_a_module_is_looked_up_from_the_workdir(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["mod", "--root", str(root), "--path", "src", "--", "python", "-m", "train"]
+    assert newjob.main(argv) == 0
+    assert "The module after -m is looked up from src" in capsys.readouterr().out
