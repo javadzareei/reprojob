@@ -397,3 +397,37 @@ def test_new_notes_that_a_module_is_looked_up_from_the_workdir(tmp_path, capsys)
     argv = ["mod", "--root", str(root), "--path", "src", "--", "python", "-m", "train"]
     assert newjob.main(argv) == 0
     assert "The module after -m is looked up from src" in capsys.readouterr().out
+
+
+def test_new_leaves_the_module_after_dash_m_alone(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    (root / "timeit").mkdir()
+    argv = ["bench", "--root", str(root), "--path", "timeit", "--print", "--",
+            "python", "-m", "timeit", "-n", "1", "pass"]  # fmt: skip
+    assert newjob.main(argv) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["command"] == ["{python}", "-m", "timeit", "-n", "1", "pass"]
+    assert "module after -m" in captured.err
+    argv = ["train", "--root", str(root), "--path", "src", "--print", "--",
+            "python", "src/train.py", "-m", "5"]  # fmt: skip
+    assert newjob.main(argv) == 0
+    assert "module after -m" not in capsys.readouterr().err
+
+
+def test_new_keeps_finding_inputs_when_a_workdir_is_given(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["train", "--root", str(root), "--workdir", "src", "--print", "--",
+            "python", "src/train.py", "data/train.csv"]  # fmt: skip
+    assert newjob.main(argv) == 0
+    spec = json.loads(capsys.readouterr().out)
+    assert spec["paths"] == ["src", "data"]
+    assert spec["workdir"] == "src"
+    assert spec["command"] == ["{python}", "train.py", "../data/train.csv"]
+
+
+def test_new_normalizes_inner_dot_dot_in_command_words(tmp_path, capsys):
+    root = _train_repo(tmp_path)
+    argv = ["train", "--root", str(root), "--path", "src", "--print", "--",
+            "python", "src/../src/train.py"]  # fmt: skip
+    assert newjob.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["command"] == ["{python}", "train.py"]

@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import json
 import os
+import posixpath
 import shlex
 import sys
 from pathlib import Path
@@ -42,6 +43,8 @@ def _inside(rel: str, base: str) -> bool:
 
 def _repo_relpath(root: Path, word: str) -> str | None:
     """*word* as a normalized path of an existing file or folder in *root*, else ``None``."""
+    if word and not word.startswith("/"):
+        word = posixpath.normpath(word)  # src/../src/x.py names src/x.py
     try:
         rel = safe_relpath(word, "command")
     except JobError:
@@ -135,13 +138,14 @@ def _fit_command(
     notes: list[str] = []
     if out and out[0] in _PYTHON_WORDS:
         out[0] = "{python}"
-    if out and out[0] == "{python}" and "-m" in out[1:]:
+    module_at = 2 if len(out) > 2 and out[0] == "{python}" and out[1] == "-m" else None
+    if module_at is not None:
         notes.append(
             f"The module after -m is looked up from {workdir}, where the job runs; "
             "it is not rewritten"
         )
     for i, word in enumerate(out):
-        if word == "{python}":
+        if word == "{python}" or i == module_at:
             continue
         rel = _repo_relpath(root, _from_root(root, word))
         in_workdir = None if Path(word).is_absolute() else _repo_relpath(root, f"{workdir}/{word}")
@@ -326,12 +330,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.paths:
             paths = list(dict.fromkeys(_check_path(root, p) for p in args.paths))
-        elif args.workdir:
-            paths = [_check_path(root, args.workdir)]
         else:
-            paths, found = _paths_from_command(root, command)
+            try:
+                paths, found = _paths_from_command(root, command)
+            except _Usage:
+                if not args.workdir:
+                    raise
+                paths, found = [], []
             paths = [_check_path(root, p) for p in paths]
             notes += found
+            if args.workdir:
+                wanted = _check_path(root, args.workdir)
+                if not any(_inside(wanted, p) for p in paths):
+                    paths.append(wanted)
         if args.workdir:
             workdir = safe_relpath(args.workdir.rstrip("/") or args.workdir, "--workdir")
             if not any(_inside(workdir, p) for p in paths):
