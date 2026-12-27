@@ -1,6 +1,7 @@
 """Unified command-line interface for reprojob.
 
 Subcommands:
+    - ``reprojob new``: write a new job file from a command line.
     - ``reprojob run``: execute or list named compute jobs.
     - ``reprojob verify``: verify a local run output directory against ``manifest.json``.
     - ``reprojob attest``: write a deterministic in-toto v1 attestation statement.
@@ -15,9 +16,10 @@ from __future__ import annotations
 import argparse
 import sys
 
-from reprojob import __version__, attest, diff, fetch, kaggle, publish, run, verify
+from reprojob import __version__, attest, diff, fetch, kaggle, newjob, publish, run, verify
 
 _DISPATCH = {
+    "new": newjob.main,
     "run": run.main,
     "verify": verify.main,
     "attest": attest.main,
