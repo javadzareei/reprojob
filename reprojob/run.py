@@ -1779,6 +1779,8 @@ def run(
     try:
         # mkstemp gives 0600; a manifest written by a plain open() would be
         # 0666 & ~umask, so restore that mode before the atomic replace.
+        # NOSONAR: the umask is applied in _default_file_mode(), so the mode
+        # is never world-accessible.
         manifest_path.parent.joinpath(tmp_path.name).chmod(_default_file_mode())
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
