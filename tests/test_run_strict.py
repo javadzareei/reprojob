@@ -17,6 +17,7 @@ import venv
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from reprojob import run as run_mod
 from reprojob.config import LockConfig
@@ -192,6 +193,10 @@ class StrictRunTest(unittest.TestCase):
         self._job_with("preload", env=env)
         self._job_with("preload-named", env=env, command=[sys.executable, "job.py"])
         self._job_with("preload-other", env=env, command=[str(named), "job.py"], lock=_lock(packages=[]))
+        with mock.patch.dict(os.environ, env):  # the same library in the shell that starts reprojob
+            info = run_mod.environment(self.root, sys.executable)
+            self.assertEqual(info["python"], platform.python_version())
+            self.assertIsNone(info["python_seen_by_job"])
         for job in ("preload", "preload-named", "preload-other"):
             with self.subTest(job=job):
                 _, m, _ = self._run(job, strict=True)

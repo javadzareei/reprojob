@@ -1205,10 +1205,12 @@ def environment(
     interp: dict[str, Any] = {"python": None, "implementation": None}
     packages: dict[str, str | None] = {p: None for p in checked_packages}
     seen: dict[str, str | None] | None = None
-    if env is not None:
-        env = {name: value for name, value in env.items() if name not in LOADER_INJECTION}
+    host_env, env = (
+        {name: value for name, value in source.items() if name not in LOADER_INJECTION}
+        for source in (os.environ, os.environ if env is None else env)
+    )
     own = _probe_lines(
-        [python, "-I", "-S", "-c", INTERPRETER_PROBE], None if python == sys.executable else env, cwd
+        [python, "-I", "-S", "-c", INTERPRETER_PROBE], host_env if python == sys.executable else env, cwd
     )
     answer = own[0] if len(own) == 1 and isinstance(own[0], dict) else {}
     stdlib = answer.get("path")
