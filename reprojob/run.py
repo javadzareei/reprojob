@@ -1170,7 +1170,8 @@ INTERPRETER_PROBE = (
 JOB_PROBE = (
     "import sys\n"
     "loaded = sys.modules.get('platform')\n"
-    "path = sys.path[:] if getattr(sys.flags, 'safe_path', False) else sys.path[1:]\n"
+    "safe = sys.flags.isolated or getattr(sys.flags, 'safe_path', False)\n"
+    "path = sys.path[:] if safe else sys.path[1:]\n"
     "sys.path[:] = sys.argv[2:]\n"
     "import email.parser, importlib.metadata as md, json\n"
     "write, dumps = sys.stdout.write, json.dumps\n"
