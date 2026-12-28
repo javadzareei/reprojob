@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.4.1 (2026-12-28)
+## 0.4.1 (2026-12-29)
 
 Three fixes to 0.4.0. No job file has to be changed when you upgrade, but two results can differ:
 
