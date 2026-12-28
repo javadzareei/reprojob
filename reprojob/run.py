@@ -1922,6 +1922,8 @@ def run(
         else:
             match = inputs_match_commit(root, pre_git_commit, spec["paths"], work)
             inputs_dirty = None if match is None else not match
+            if match is None and pre_git_error is None:
+                pre_git_error = "git could not compare the copied inputs with the commit"
     before_dirs: set[str] = set()
     before = snapshot(work, directories=before_dirs)
     before_all = list_all_files(work)
@@ -2057,6 +2059,9 @@ def run(
         removed = sorted((before.keys() - after.keys()) | (before_dirs - after_dirs - after.keys()))
         # Files the job wrote into cache directories (SKIP_DIRS): the snapshot prunes
         # those folders, so list them instead of leaving them out silently.
+        # Known limit: a job that OVERWRITES a pre-existing file under a SKIP_DIRS
+        # folder is not detected here (the baseline records paths, not content);
+        # only new paths are reported in results_skipped.
         skipped_new = [
             rel
             for rel in skipped_new_files(work, before_all)

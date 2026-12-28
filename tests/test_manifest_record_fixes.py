@@ -144,6 +144,24 @@ class ManifestRecordFixesTest(unittest.TestCase):
         self.assertIsNone(m["git_error"])
         self.assertEqual(m["git_commit"], git(root, "rev-parse", "HEAD").strip())
 
+    def test_git_error_is_set_when_the_copy_check_cannot_compare(self) -> None:
+        """Pre-run Git reads succeed, but the copy comparison cannot tell: git_error explains null."""
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        out = self.tmp / "out"
+        with mock.patch.object(
+            run_mod,
+            "inputs_match_commit",
+            return_value=None,
+        ):
+            self.assertEqual(run_mod.run("toy", root, out), 0)
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["git_commit"], git(root, "rev-parse", "HEAD").strip())
+        self.assertIsNone(m["inputs_dirty"])
+        self.assertEqual(
+            m["git_error"],
+            "git could not compare the copied inputs with the commit",
+        )
+
 
 def _as_lock_match():
     """Reuse tests._helpers.as_lock_match without importing it twice."""
