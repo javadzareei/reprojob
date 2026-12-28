@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from reprojob import run as run_mod
@@ -44,6 +45,15 @@ FINISHED_HELPER = (
     "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
     "                 stderr=subprocess.DEVNULL)\n"
     "time.sleep(1)\n"
+)
+
+
+# A helper in its own session that keeps the job's output open. It ends by itself after 20 seconds.
+OUTPUT_HOLDER = (
+    "import subprocess, sys\n"
+    "print('before', flush=True)\n"
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)\n"
+    "open('holder.pid', 'w').write(str(p.pid))\n"
 )
 
 
@@ -341,6 +351,58 @@ class ReviewRoundTwoTests(_TmpCase):
             result = run_mod._execute([str(self.tmp / "no-such-program")], self.tmp, {}, out, 5, 100, report)
         self.assertIsNotNone(result[4])
         self.assertIs(report["unchecked"], False)
+
+
+@unittest.skipUnless(os.name == "posix", "needs sessions")
+class HeldOutputTests(_TmpCase):
+    """Without the child subreaper (macOS), a process in its own session cannot be stopped."""
+
+    def _run(
+        self, code: str, *, still_there: bool = True, **overrides: Any
+    ) -> tuple[float, dict[str, Any], Path]:
+        job = toy_job(command=["{python}", "-c", code])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"holder": job})
+        out = self.tmp / "out"
+        started = time.monotonic()
+        with (
+            mock.patch.object(run_mod, "_prctl_subreaper", return_value=None),
+            mock.patch.object(run_mod, "OUTPUT_DRAIN_SECONDS", 1.0),
+            self.assertRaisesRegex(run_mod.JobError, "still had the job's output open 1 seconds after"),
+        ):
+            run_mod.run("holder", root, out, **overrides)
+        took = time.monotonic() - started
+        pid = int((out / "results/toy/sub/holder.pid").read_text())
+        if still_there:
+            self.assertTrue(_pid_is_alive(pid), "the holder ended before the run, so this shows nothing")
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        return took, json.loads((out / "manifest.json").read_text(encoding="utf-8")), out
+
+    def test_a_run_does_not_wait_for_a_process_that_keeps_the_output_open(self) -> None:
+        took, manifest, out = self._run(OUTPUT_HOLDER)
+        self.assertLess(took, 15)
+        self.assertEqual((manifest["exit_code"], manifest["timed_out"]), (0, False))
+        self.assertIn("output open", manifest["post_run_error"])
+        # What the job wrote before that is in the log, and the digest is of that log.
+        self.assertEqual((out / "stdout.txt").read_bytes(), b"before\n")
+        self.assertEqual(manifest["stdout_sha256"], hashlib.sha256(b"before\n").hexdigest())
+
+    def test_a_timed_out_run_does_not_wait_for_it_either(self) -> None:
+        took, manifest, _ = self._run(OUTPUT_HOLDER + "import time; time.sleep(20)\n", timeout_seconds=2)
+        self.assertLess(took, 15)
+        self.assertEqual((manifest["exit_code"], manifest["timed_out"]), (124, True))
+
+    def test_a_process_that_never_stops_writing_does_not_hold_the_run(self) -> None:
+        # It ends when the run closes the pipe, so it may be gone afterwards.
+        writer = OUTPUT_HOLDER.replace(
+            "import time; time.sleep(20)",
+            "import os, time; t = time.time()\\nwhile time.time() < t + 20: os.write(1, b\\'y\\' * 4096)",
+        )
+        took, manifest, out = self._run(writer, still_there=False, max_log_bytes=1000)
+        self.assertLess(took, 15)
+        self.assertTrue(manifest["output_truncated"])
+        self.assertEqual((out / "stdout.txt").stat().st_size, 1000)
 
 
 class ResultDigestTests(_TmpCase):

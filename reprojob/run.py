@@ -53,6 +53,7 @@ import os
 import platform
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -98,6 +99,8 @@ STRICT_LOCK_EXIT = 4
 MANIFEST_VERSION = 1
 # Most bytes kept in each of stdout.txt and stderr.txt.
 MAX_LOG_BYTES = 256 * 1024 * 1024
+# How long after the job's end its output may stay open in a process that could not be stopped.
+OUTPUT_DRAIN_SECONDS = 30.0
 
 # Python settings in the job's environment that are recorded in ``manifest.json``.
 JOB_PYTHON_ENV_RECORDED = ("PYTHONPATH", "PYTHONHASHSEED")
@@ -1481,15 +1484,36 @@ def _write_log(dst: IO[bytes], data: bytes, state: dict[str, Any]) -> None:
         state["log_error"] = f"writing the job's output failed: {exc}"
 
 
-def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any]) -> None:
+def _chunks(src: IO[bytes], stop: threading.Event) -> Iterator[bytes]:
+    """Yield what an unbuffered pipe holds until it ends or, on POSIX, until ``stop`` is set.
+
+    Windows cannot wait on a pipe with a time limit, so there a read waits for the pipe itself.
+    """
+    if os.name == "posix":
+        # Poll needs no file descriptor of its own, so it also works when none is left.
+        with selectors.PollSelector() as ready:
+            ready.register(src, selectors.EVENT_READ)
+            while not stop.is_set():
+                if ready.select(timeout=0.5):
+                    if not (chunk := src.read(65536)):
+                        return
+                    yield chunk
+    else:
+        while not stop.is_set() and (chunk := src.read(65536)):
+            yield chunk
+
+
+def _pump(
+    src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any], stop: threading.Event
+) -> None:
     """Copy ``src`` to ``dst`` until ``limit`` bytes are written, then read and drop the rest.
 
     A failed write does not stop the reading: a job whose output nobody reads blocks on a
-    full pipe until its timeout.
+    full pipe until its timeout. Setting ``stop`` does, see :func:`_chunks`.
     """
     written = 0
     try:
-        while chunk := src.read(65536):
+        for chunk in _chunks(src, stop):
             room = limit - written
             if room > 0:
                 _write_log(dst, chunk[:room], state)
@@ -1744,10 +1768,12 @@ def _execute(
     processes, ``report["unstopped"]`` says whether any could not be stopped, and
     ``report["unchecked"]`` says that Linux would not let this process adopt them. A process
     that was already a subreaper stays one. Other systems stop only the job's process group.
+    ``report["held"]`` says that something still had the job's output open
+    :data:`OUTPUT_DRAIN_SECONDS` after the job ended; the logs then end there.
     """
     if report is None:
         report = {}
-    report.update(escaped=0, unstopped=False, unchecked=False)
+    report.update(escaped=0, unstopped=False, unchecked=False, held=False)
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
     adopting = _subreaper_enter()
@@ -1767,6 +1793,7 @@ def _execute(
                     cwd=cwd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    bufsize=0,
                     env=env,
                     start_new_session=(os.name == "posix"),
                 )
@@ -1776,8 +1803,11 @@ def _execute(
                 code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
                 return code, False, False, state["log_error"], launch_error_text(exc)
             assert proc.stdout is not None and proc.stderr is not None
+            stop_reading = threading.Event()
             pumps = [
-                threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
+                threading.Thread(
+                    target=_pump, args=(stream, dst, max_log_bytes, state, stop_reading), daemon=True
+                )
                 for stream, dst in ((proc.stdout, so), (proc.stderr, se))
             ]
             for t in pumps:
@@ -1806,11 +1836,18 @@ def _execute(
                 escaped, all_stopped = adopter.stop()
                 report.update(escaped=escaped, unstopped=not all_stopped)
                 stopped_leftovers = stopped_leftovers or escaped > 0
+            # A process outside the job's group can keep a pipe open; do not wait on it forever.
+            deadline = time.monotonic() + OUTPUT_DRAIN_SECONDS
             for t in pumps:
-                # A process outside the job's group can keep a pipe open; do not wait on it forever.
-                t.join(timeout=30)
-            proc.stdout.close()
-            proc.stderr.close()
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+            report["held"] = any(t.is_alive() for t in pumps)
+            stop_reading.set()
+            for t, stream in zip(pumps, (proc.stdout, proc.stderr), strict=True):
+                t.join(timeout=5)
+                # Never close a stream that a thread still reads (Windows): that could block, or
+                # hand the thread another file with the same number.
+                if not t.is_alive():
+                    stream.close()
             if stopped_leftovers:
                 _write_log(se, b"reprojob: stopped processes the job left running\n", state)
             if state["truncated"]:
@@ -1959,6 +1996,12 @@ def run(
             )
         if stop_report.get("unstopped"):
             post_errors.append("processes the job started could not all be stopped")
+        if stop_report.get("held"):
+            post_errors.append(
+                "a process the job left running still had the job's output open "
+                f"{OUTPUT_DRAIN_SECONDS:g} seconds after the job ended; it was not waited for, so "
+                "the logs and the files it was writing may be incomplete"
+            )
         if stop_report.get("unchecked"):
             post_errors.append(
                 "could not check for processes the job left running in other sessions "
