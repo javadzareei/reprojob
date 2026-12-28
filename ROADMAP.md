@@ -14,7 +14,6 @@ Pull requests under review or being revised:
 - [#37](https://github.com/javadzareei/reprojob/pull/37) fix(kaggle): verify pre-submit output hashes and record mounted dataset versions
 - [#42](https://github.com/javadzareei/reprojob/pull/42) fix(kaggle): enforce pre-submit expected outputs and record mounted dataset versions (#23)
 - [#106](https://github.com/javadzareei/reprojob/pull/106) Record skipped cache files and Git errors; write the manifest atomically
-- [#108](https://github.com/javadzareei/reprojob/pull/108) Take the recorded Python from an isolated run of the interpreter
 
 ### Known problems
 
