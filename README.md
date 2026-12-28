@@ -34,8 +34,9 @@ Use Kaggle offload for machine-learning and data-science workloads that comply w
 
 - **Python 3.11.4 or newer** (standard library only at runtime — zero third-party runtime dependencies).
 - **`git` on `PATH`** (required for `reprojob fetch` and `reprojob kaggle build|submit`; used by `reprojob run` to record `git_commit` and `inputs_dirty`, falling back to `null` if unavailable).
-- **Operating systems**: tested in CI on Linux (Ubuntu) and macOS. Windows is meant to work through Python's `pathlib` and `shutil`, but it is not tested in CI yet. Two platform notes:
+- **Operating systems**: tested in CI on Linux (Ubuntu) and macOS. Windows is meant to work through Python's `pathlib` and `shutil`, but it is not tested in CI yet. Three platform notes:
   - `cpu_model` and `mem_total_mb` in `manifest.json` read Linux `/proc` files and are recorded as `null` on macOS/Windows.
+  - When a job exits, `reprojob run` stops what it left running before it records the results. On Linux this includes processes the job started in their own session (for example with `setsid`): such a process is stopped, and because files it was writing may be incomplete, the run ends with a `post_run_error`. If Linux does not allow `reprojob` to adopt such processes (`prctl(PR_SET_CHILD_SUBREAPER)`), the run also ends with a `post_run_error`, because it cannot show that nothing is still running. A run only stops processes it started: those in the job's process group, and those that carry the `REPROJOB_RUN_MARK` variable it adds to the job's environment, so other runs and other children of a program that calls `run()` are left alone. A process that leaves the job's process group and also removes that variable is not stopped. On macOS only the job's own process group is stopped, and on Windows nothing is stopped after the job exits.
   - On Windows, if creating a directory symlink fails without Developer Mode or elevated privileges, `mount_data()` automatically falls back to hard-linking (or copying across devices); you can also pass `--data-mode copy`.
 - **Optional extras** (only needed for remote API commands):
   - `pip install "reprojob[kaggle]"` — for `reprojob kaggle submit|status|collect` and `reprojob publish kaggle` (requires a current `kaggle` SDK supporting `KAGGLE_API_TOKEN`).
@@ -55,6 +56,17 @@ python -m pip install -e .
 ```
 
 *(Use `python -m pip install -e ".[dev]"` if you also want `pytest` and `ruff`.)*
+
+To turn a command you already run into a job, run it through `reprojob new` from the root of your repository:
+
+```console
+$ reprojob new train --path src --path data/train.csv --timeout 30 -- python src/train.py --seed 7
+In the command, src/train.py becomes train.py (the job runs in src)
+Wrote jobs/train.json
+Run it:  reprojob run train
+```
+
+Everything after `--` becomes the job's `command`, with a leading `python` or `python3` turned into `{python}`, reprojob's own interpreter. The job runs in the path closest to the root (`--workdir` picks another one), so words of the command that name files inside the paths are rewritten to fit it, and a file outside every path is refused, because the job would not see it; a word like `--data=data/x.csv` is left as it is. Without `--path`, the folders of the repository files named in the command are used. The job file is checked exactly as `reprojob run` checks it before it is written, an existing file is never overwritten, and `--print` writes it to standard output instead.
 
 ### 2. List and run the deterministic smoke job
 
@@ -124,6 +136,7 @@ Run `reprojob --version` to print the installed version, or `reprojob <subcomman
 | Command | Flags | Purpose |
 |---|---|---|
 | `reprojob --version` | — | Print the installed `reprojob` version and exit |
+| `reprojob new JOB` | `--path PATH` (repeatable), `--workdir DIR`, `--timeout MINUTES`, `--description TEXT`, `--print`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `-- COMMAND...` | Write a validated job file from a command line, without overwriting or following symlinks |
 | `reprojob run [JOB]` | `--list`, `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--out DIR`, `--keep-work`, `--data-mode {symlink,hardlink,copy}`, `--timeout-grace-seconds SEC`, `--strict` | List or execute a named compute job in an isolated working copy (default `--out`: `<root>/out/compute/<job>-<utc>-<id>`); with `--strict` a run that cannot show it matched `[lock]` exits `4` |
 | `reprojob verify DIR` | `--json`, `--strict` | Verify a local run directory against its `manifest.json` (`results/`, `stdout.txt`, `stderr.txt`, and `inputs` listing) |
 | `reprojob attest DIR` | `--include-host-env`, `--strict`, `--json` | Verify a run directory and write deterministic `attestation.intoto.json` and `attestation.predicate.json` files |
