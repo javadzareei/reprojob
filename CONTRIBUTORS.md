@@ -43,3 +43,5 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#101](https://github.com/javadzareei/reprojob/pull/101) Test the message for every damaged run folder
   - [#102](https://github.com/javadzareei/reprojob/pull/102) Preserve example dataset bytes across Git checkout settings
   - [#104](https://github.com/javadzareei/reprojob/pull/104) Explain CRLF-only stdout mismatches
+- [@dantebo3010](https://github.com/dantebo3010)
+  - [#79](https://github.com/javadzareei/reprojob/pull/79) feat: add reprojob new to write a job file

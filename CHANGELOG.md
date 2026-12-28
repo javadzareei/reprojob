@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.4.0 (2026-12-28)
+
+A job can no longer change which Python its own record names, a new command writes job files for you, and a run stops what the job left behind. Things that can behave differently after the upgrade:
+
+- **A run can now fail where it passed before**: when a job left a process running in a session of its own (Linux), when `--strict` finds that the job saw another Python, and when a program could not be started (see the entries below).
+- A job that times out gets `SIGTERM` and 5 seconds before `SIGKILL`. Set `timeout_grace_seconds` to `0` for the old behaviour.
+- `manifest.json` has new keys; `verify` reads manifests of earlier versions as before. As with every new version, `kaggle build` gives the same job a new `bundle_sha256`.
+
+- Security: a file on the job's `PYTHONPATH`, such as a `platform.py`, and a library in its `LD_PRELOAD` can no longer change the `python` and `implementation` that `manifest.json` records and `reprojob attest` signs. They now come from an isolated run of the interpreter. When Python code on the job's path makes it see another Python, the new key `environment.python_seen_by_job` holds what it sees, `run --strict` ends with `4` (`interpreter_mismatch`), and `verify` and `attest` warn. This holds for a job that starts with `{python}`. A job that names another command, such as `python3`, still decides which program answers, for example with a `PATH` in its `env`, and that program can name any version. A manifest of 0.3.0 or earlier can hold a wrong version if the job set `PYTHONPATH`, `LD_PRELOAD` or `PATH`: run the job again if you rely on it. An interpreter that needs `PYTHONHOME` is now recorded as `null`, so its lock check fails.
+- `reprojob new JOB -- COMMAND...` writes a checked job file from a command line, fitted to the job's working folder, without overwriting files or following symlinks. Thanks to [@dantebo3010](https://github.com/dantebo3010).
+- `reprojob run` stops processes that a job left running in their own session on Linux, and fails the run when it had to. Results are hashed as they are copied, and inputs that changed while they were copied are marked as changed.
+- On a timeout on Linux and macOS, the job gets `SIGTERM` and time to finish (`timeout_grace_seconds`, 5 seconds by default) before `SIGKILL` ([#11](https://github.com/javadzareei/reprojob/issues/11), by [@Margish-sojitra](https://github.com/Margish-sojitra)).
+- `reprojob run` exits `126` when the job's command was found but could not be started (for example `Exec format error`), instead of `2`, and records the reason in `launch_error`. `verify` and `attest` treat such a run, and one whose command was not found, as failed ([#9](https://github.com/javadzareei/reprojob/issues/9)).
+- `reprojob run` says so when stdout differs from the expected file only in its line endings, CRLF or LF. Thanks to [@KaranDev316](https://github.com/KaranDev316).
+
 ## 0.3.0 (2026-12-24)
 
 You can now check a finished run again, compare two runs, and sign results on GitHub so that others can see where they came from. Nothing has to be changed when you upgrade. `manifest.json` has two new keys, `strict` and `strict_lock_problems`. As with every new version, `kaggle build` gives the same job a new `bundle_sha256`, because the bundle contains reprojob itself; 0.3.0 still collects and verifies kernels that 0.2.2 submitted.
