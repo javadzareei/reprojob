@@ -1,6 +1,6 @@
 # reprojob Roadmap
 
-`reprojob` 0.3.0 provides the core reproducible job runner, commands to verify, compare and attest finished runs, read-only Git data branch fetcher, deterministic offline Kaggle kernel bundler/verifier, and verified private dataset publisher.
+`reprojob` 0.4.0 provides the core reproducible job runner, commands to verify, compare and attest finished runs, read-only Git data branch fetcher, deterministic offline Kaggle kernel bundler/verifier, and verified private dataset publisher.
 
 ## Planned Milestones
 
@@ -10,7 +10,7 @@
 - [x] `reprojob diff <manifest-a> <manifest-b>` to summarize environment, input listing, timing, and output hash differences between two runs.
 - [x] `reprojob run --strict` for CI: exit `4` for a lock mismatch, `3` for a failed exact check, and the job's own code otherwise.
 
-### 0.4.0 — Extended Backends and Artifact Inspection
+### Later — Extended Backends and Artifact Inspection
 - Minimal inherited child environment with explicit allowlist, manifest/artifact redaction, and an OIDC-only Hugging Face publishing mode (`--oidc-only`).
 - JSON Schema file exported for job specifications (`schemas/job.schema.json`) to enable editor autocompletion and validation.
 - Online remote dataset version and digest capture at `reprojob kaggle submit` time for `kaggle.dataset_sources` and `model_sources`.
