@@ -75,6 +75,10 @@ def unenforced_problems(
     problems: list[str] = []
     if env.get("matches_lock") is False:
         problems.append(f"the {env_label} environment does not match the configured lock")
+    if env.get("python_seen_by_job") is not None:
+        problems.append(
+            f"the {env_label} environment made the job see another Python than the interpreter it ran on"
+        )
     if manifest.get("exact_checks_enforced") is False and (
         manifest.get("stdout_matches_expected") is False or manifest.get("expected_sha256_all_ok") is False
     ):

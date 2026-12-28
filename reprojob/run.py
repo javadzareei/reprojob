@@ -1117,6 +1117,65 @@ def job_interpreter(command: list[str]) -> str:
     return sys.executable
 
 
+# Run with -I -S: only the interpreter's own standard library is on the path, and no
+# sitecustomize.py or .pth file runs.
+INTERPRETER_PROBE = (
+    "import json, platform, sys\n"
+    "print(json.dumps({'python': platform.python_version(),\n"
+    "    'implementation': platform.python_implementation(), 'path': sys.path}))"
+)
+# Run as the job runs. Everything the package check needs is imported from the standard library
+# (the path that the first probe found, in sys.argv[2:]) before the job's own path counts, so a
+# json.py there cannot change the answer. The first line is written before ``platform`` is
+# imported the way the job would import it: from its own path, unless its startup code
+# (sitecustomize.py) has loaded it already.
+JOB_PROBE = (
+    "import sys\n"
+    "loaded = sys.modules.get('platform')\n"
+    "path = sys.path[:] if getattr(sys.flags, 'safe_path', False) else sys.path[1:]\n"
+    "sys.path[:] = sys.argv[2:]\n"
+    "import email.parser, importlib.metadata as md, json\n"
+    "write, dumps = sys.stdout.write, json.dumps\n"
+    "sys.modules.pop('platform', None)\n"
+    "if loaded is not None:\n"
+    "    sys.modules['platform'] = loaded\n"
+    "sys.path[:] = path\n"
+    "pkgs = {}\n"
+    "for name in json.loads(sys.argv[1]):\n"
+    "    try:\n"
+    "        pkgs[name] = md.version(name)\n"
+    "    except md.PackageNotFoundError:\n"
+    "        pkgs[name] = None\n"
+    "write(dumps(pkgs) + '\\n')\n"
+    "sys.stdout.flush()\n"
+    "try:\n"
+    "    import platform\n"
+    "    seen = {'python': str(platform.python_version())[:100],\n"
+    "            'implementation': str(platform.python_implementation())[:100]}\n"
+    "except BaseException:\n"
+    "    seen = {}\n"
+    "write(dumps(seen) + '\\n')\n"
+)
+
+
+# Variables that make the dynamic loader put other code into every program it starts. A job may
+# use them, but they could answer in place of the interpreter, so the probes run without them.
+LOADER_INJECTION = ("LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES")
+
+
+def _probe_lines(
+    command: list[str], env: dict[str, str] | None, cwd: Path | None
+) -> list[Any]:
+    """Run a probe and return the JSON value of each line it printed; empty when it failed."""
+    try:
+        res = subprocess.run(
+            command, cwd=cwd, env=env, capture_output=True, text=True, timeout=60, check=True
+        )
+        return [json.loads(line) for line in res.stdout.splitlines()]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
 def environment(
     root: Path,
     python: str,
@@ -1127,8 +1186,12 @@ def environment(
 ) -> dict[str, Any]:
     """Inspect the Python interpreter, checked packages, lock status, and host hardware.
 
-    The probe runs ``python`` with ``env`` (default: ``os.environ``) in ``cwd``, as the job runs,
-    so ``PYTHONPATH``, user site-packages and a relative path resolve the way they do for the job.
+    Two probes run ``python`` in ``cwd`` with ``env`` (default: ``os.environ``), as the job runs, but
+    without :data:`LOADER_INJECTION`. The first one is isolated (``-I -S``) and gives the version and
+    the implementation, so nothing on the job's ``PYTHONPATH`` can change them; for reprojob's own
+    interpreter it does not get the job's environment at all. The second one gives the package versions, with
+    ``PYTHONPATH`` and user site-packages as the job sees them, and what the job itself would read
+    as its Python: ``python_seen_by_job`` holds that when it differs, and is ``None`` when not.
     """
     lock_cfg = lock_config or LockConfig()
     pins = lock_pins(root, lock_cfg.file)
@@ -1139,42 +1202,32 @@ def environment(
         if lock_cfg.packages
         else sorted(pins)
     )
-    probe = (
-        # Leave out the probe's working directory, so a job file such as json.py there
-        # can't replace the modules the probe imports.
-        "import sys\n"
-        "if not getattr(sys.flags, 'safe_path', False):\n"
-        "    del sys.path[0]\n"
-        "import importlib.metadata as md, json, platform\n"
-        "pkgs = {}\n"
-        "for name in json.loads(sys.argv[1]):\n"
-        "    try:\n"
-        "        pkgs[name] = md.version(name)\n"
-        "    except md.PackageNotFoundError:\n"
-        "        pkgs[name] = None\n"
-        "print(json.dumps({\n"
-        "    'python': platform.python_version(),\n"
-        "    'implementation': platform.python_implementation(),\n"
-        "    'packages': pkgs,\n"
-        "}))"
+    interp: dict[str, Any] = {"python": None, "implementation": None}
+    packages: dict[str, str | None] = {p: None for p in checked_packages}
+    seen: dict[str, str | None] | None = None
+    host_env, env = (
+        {name: value for name, value in source.items() if name not in LOADER_INJECTION}
+        for source in (os.environ, os.environ if env is None else env)
     )
-    try:
-        res = subprocess.run(
-            [python, "-c", probe, json.dumps(checked_packages)],
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        interp = json.loads(res.stdout)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        interp = {
-            "python": None,
-            "implementation": None,
-            "packages": {p: None for p in checked_packages},
-        }
+    own = _probe_lines(
+        [python, "-I", "-S", "-c", INTERPRETER_PROBE], host_env if python == sys.executable else env, cwd
+    )
+    answer = own[0] if len(own) == 1 and isinstance(own[0], dict) else {}
+    stdlib = answer.get("path")
+    if (
+        all(isinstance(answer.get(key), str) for key in interp)
+        and isinstance(stdlib, list)
+        and all(isinstance(entry, str) for entry in stdlib)
+    ):
+        interp = {key: answer[key] for key in interp}
+        job = _probe_lines([python, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd)
+        if job and isinstance(job[0], dict):
+            found = {p: job[0].get(p) for p in checked_packages}
+            packages = {p: v if isinstance(v, str) else None for p, v in found.items()}
+        view = job[1] if len(job) == 2 and isinstance(job[1], dict) else {}
+        view = {key: view.get(key) for key in interp}
+        if view != interp:
+            seen = view
 
     expected_pkgs = {p: pins.get(p) for p in checked_packages} if lock_cfg.file is not None else {}
     lock_file_sha256 = (
@@ -1195,7 +1248,7 @@ def environment(
         pkgs_ok = True
         if lock_cfg.file is not None and checked_packages:
             pkgs_ok = all(
-                pins.get(p) is not None and interp["packages"].get(p) == pins.get(p)
+                pins.get(p) is not None and packages.get(p) == pins.get(p)
                 for p in checked_packages
             )
         matches = py_ok and impl_ok and pkgs_ok
@@ -1204,7 +1257,8 @@ def environment(
         "interpreter": python,
         "python": interp["python"],
         "implementation": interp["implementation"],
-        "packages": interp["packages"],
+        "python_seen_by_job": seen,
+        "packages": packages,
         "lock_file": lock_cfg.file,
         "lock_file_sha256": lock_file_sha256,
         "lock_python_prefix": lock_cfg.python_prefix,
@@ -1227,7 +1281,9 @@ def strict_lock_problems(
     """Return why ``env_info`` does not prove a run matched its lock; empty when it does.
 
     Used by ``reprojob run --strict``. Each entry is one stable word, so CI can read it:
-    ``no_lock_file``, ``interpreter_unknown``, ``interpreter_probe_failed``, ``python``,
+    ``no_lock_file``, ``interpreter_unknown``, ``interpreter_probe_failed``,
+    ``interpreter_mismatch`` (the job would read another version or implementation than the
+    interpreter has, see ``python_seen_by_job``), ``python``,
     ``implementation``, ``no_checked_packages`` or ``package:<name>``. Without
     ``lock.python_prefix`` the Python version itself is not compared, only the implementation.
     ``interpreter_unknown`` means ``command[0]`` is neither ``{python}`` nor a Python (a shell,
@@ -1241,6 +1297,8 @@ def strict_lock_problems(
     if env_info.get("python") is None:
         problems.append("interpreter_probe_failed")
         return problems
+    if env_info.get("python_seen_by_job") is not None:
+        problems.append("interpreter_mismatch")
     prefix = lock_config.python_prefix
     if prefix is not None and not env_info["python"].startswith(prefix):
         problems.append("python")
