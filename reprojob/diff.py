@@ -143,6 +143,10 @@ def compare_manifests(manifest_a: dict[str, Any], manifest_b: dict[str, Any]) ->
                 "a": env_a.get("implementation"),
                 "b": env_b.get("implementation"),
             },
+            "python_seen_by_job": {
+                "a": env_a.get("python_seen_by_job"),
+                "b": env_b.get("python_seen_by_job"),
+            },
             "packages_changed": pkg_changes,
             "matches_lock": {
                 "a": env_a.get("matches_lock"),
@@ -211,6 +215,11 @@ def _lock_label(value: Any) -> str:
     return "none"
 
 
+def _seen_label(value: Any) -> str:
+    """Describe ``python_seen_by_job``. The job chose these words, so JSON escapes line breaks in them."""
+    return "as recorded" if value is None else json.dumps(value, sort_keys=True)
+
+
 def _fmt_paths(label: str, items: list[str]) -> str:
     if len(items) <= 3:
         return f"{len(items)} {label} ({', '.join(items)})"
@@ -233,6 +242,9 @@ def format_diff(diff: dict[str, Any]) -> list[str]:
     impl = env["implementation"]
     if impl["a"] != impl["b"]:
         env_parts.append(f"implementation {impl['a']} -> {impl['b']}")
+    seen = env["python_seen_by_job"]
+    if seen["a"] != seen["b"]:
+        env_parts.append(f"python seen by the job {_seen_label(seen['a'])} -> {_seen_label(seen['b'])}")
     for pkg, ch in env["packages_changed"].items():
         env_parts.append(f"{pkg} {ch['a']} -> {ch['b']}")
     lock = env["matches_lock"]

@@ -160,6 +160,37 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(parsed["results"]["removed"], ["plot.png"])
         self.assertEqual(parsed["wall_seconds"]["delta"], 2.5)
 
+    def test_another_python_seen_by_the_job_is_a_difference(self) -> None:
+        plain, null = _manifest(), _manifest()
+        null["environment"]["python_seen_by_job"] = None
+        seen = _manifest()
+        shown = {"python": "9.9.9\nenvironment: same", "implementation": "FAKE"}
+        seen["environment"]["python_seen_by_job"] = shown
+        paths = {n: str(self._write(n, m)) for n, m in (("plain", plain), ("null", null), ("seen", seen))}
+
+        def environment_line(a: str, b: str) -> str:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(diff_mod.main([paths[a], paths[b]]), 0)
+            lines = buf.getvalue().splitlines()
+            self.assertEqual(len(lines), 8)
+            return lines[1]
+
+        label = '{"implementation": "FAKE", "python": "9.9.9\\nenvironment: same"}'
+        self.assertEqual(
+            environment_line("null", "seen"), f"environment: python seen by the job as recorded -> {label}"
+        )
+        self.assertIn(f"{label} -> as recorded", environment_line("seen", "plain"))
+        # A manifest from before 0.4.0 has no such key.
+        self.assertTrue(environment_line("plain", "null").startswith("environment: same"))
+        self.assertTrue(environment_line("seen", "seen").startswith("environment: same"))
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            diff_mod.main([paths["null"], paths["seen"], "--json"])
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["environment"]["python_seen_by_job"], {"a": None, "b": shown})
+
     def test_stdout_diff_alone_returns_1_and_stderr_diff_alone_returns_0(self) -> None:
         """Differing stdout_sha256 returns 1; differing stderr_sha256 alone returns 0."""
         base = self._write("base", _manifest())
