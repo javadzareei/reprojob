@@ -7,7 +7,7 @@
 Three fixes to 0.4.0. No job file has to be changed when you upgrade, but two results can differ:
 
 - **A run can now fail where it passed before**: when a process that the job left behind kept the job's output open for more than 30 seconds. The run used to wait for it; now it ends with `2`.
-- **`run --strict` can now refuse a job with `-I`, `-E` or `-S`** whose locked packages are only where that option makes Python not look (see the first entry below).
+- **A job with `-I`, `-E` or `-S` no longer matches its lock** when a locked package is only where that option makes Python not look (see the first entry below). `run --strict` then ends with `4`. Without `--strict`, `expect_stdout` and `expect_sha256` are then not enforced, so a run that ended with `3` can end with `0`; the output of `run` and `exact_checks_enforced` in the manifest say so.
 
 - `reprojob run --strict` no longer refuses a job that starts Python with `-I` or `-E` because of a module on its `PYTHONPATH`. Both the check of what the job sees and the package check now start Python with the job's own `-E`, `-I`, `-P`, `-s` and `-S`, so a package that only `PYTHONPATH` has does not count for a job with `-I` or `-E`, and nothing from site-packages counts for one with `-S`.
 - `reprojob diff` shows when two jobs saw different Pythons (`environment.python_seen_by_job`), in the text and with `--json`. Before, it printed `environment: same`.
