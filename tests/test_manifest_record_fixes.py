@@ -79,7 +79,12 @@ class ManifestRecordFixesTest(unittest.TestCase):
         root = make_repo(self.tmp, {"toy": toy_job()})
         out = self.tmp / "out"
         self.assertEqual(run_mod.run("toy", root, out), 0)
-        self.assertEqual((out / "manifest.json").stat().st_mode & 0o777, run_mod._default_file_mode())
+        plain = out / "plain-open.txt"
+        plain.write_text("comparison\n", encoding="utf-8")
+        self.assertEqual(
+            (out / "manifest.json").stat().st_mode & 0o777,
+            plain.stat().st_mode & 0o777,
+        )
 
     def test_cache_file_that_existed_before_is_not_listed(self) -> None:
         """A cache file the repo already had is not reported as new."""
@@ -114,6 +119,21 @@ class ManifestRecordFixesTest(unittest.TestCase):
         m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         self.assertIsNone(m["git_commit"])
         self.assertEqual(m["git_error"], "git rev-parse HEAD failed (128): fatal: not a git repository")
+
+    def test_git_error_is_recorded_when_only_git_status_fails(self) -> None:
+        """A damaged index leaves the commit readable: git_error explains inputs_dirty: null."""
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        out = self.tmp / "out"
+        # Break the index for real: git rev-parse HEAD still works, git status does not.
+        (root / ".git" / "index").write_bytes(b"not an index at all\n")
+        self.assertNotEqual(run_mod.git_commit(root), None)
+        self.assertIsNone(run_mod.git_dirty(root, ["toy"]))
+        self.assertIn("git status --porcelain failed", run_mod.git_error(root) or "")
+        self.assertEqual(run_mod.run("toy", root, out), 0)
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["git_commit"], git(root, "rev-parse", "HEAD").strip())
+        self.assertIsNone(m["inputs_dirty"])
+        self.assertIn("git status --porcelain failed", m["git_error"] or "")
 
     def test_git_error_is_none_when_git_answers(self) -> None:
         """A normal run records git_error: null."""

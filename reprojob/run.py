@@ -512,13 +512,6 @@ def list_all_files(tree: Path) -> set[str]:
     return out
 
 
-def _default_file_mode() -> int:
-    """Return 0666 with the process umask applied: the mode a plain open() gives."""
-    mask = os.umask(0)  # NOSONAR: the original mask is restored on the next line
-    os.umask(mask)
-    return 0o666 & ~mask
-
-
 def skipped_new_files(tree: Path, existing: set[str]) -> list[str]:
     """Return new regular files under ``SKIP_DIRS`` that the result snapshot leaves out.
 
@@ -1034,6 +1027,37 @@ def git_error(root: Path) -> str | None:
         detail = (res.stderr or res.stdout).strip().splitlines()
         return (
             f"git rev-parse HEAD failed ({res.returncode}): {detail[-1] if detail else 'no output'}"
+        )
+    # The commit is readable but the work tree may not be: a damaged index or a
+    # broken checkout makes ``git status`` fail, which ``git_dirty`` reports as
+    # ``None``. Record that case too, with the same arguments ``git_dirty`` uses.
+    try:
+        status_res = subprocess.run(
+            [
+                "git",
+                *GIT_SAFE_OPTIONS,
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=git_env(),
+        )
+    except OSError as exc:
+        return f"git could not be started: {exc}"
+    except subprocess.TimeoutExpired:
+        return "git status --porcelain timed out after 30s"
+    if status_res.returncode != 0:
+        detail = (status_res.stderr or status_res.stdout).strip().splitlines()
+        return (
+            f"git status --porcelain failed ({status_res.returncode}): "
+            f"{detail[-1] if detail else 'no output'}"
         )
     return None
 
@@ -1879,7 +1903,9 @@ def run(
 
     pre_git_commit = git_commit(root)
     pre_inputs_dirty = git_dirty(root, spec["paths"])
-    pre_git_error = None if pre_git_commit is not None else git_error(root)
+    pre_git_error = (
+        git_error(root) if pre_git_commit is None or pre_inputs_dirty is None else None
+    )
 
     try:
         out.mkdir(parents=True, exist_ok=True)
@@ -2117,16 +2143,15 @@ def run(
     manifest_path = out / "manifest.json"
     # Atomic write, like the data inventory: a crash or a full disk during the write
     # leaves the previous manifest (or none), never a truncated half of a new one.
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{manifest_path.stem}-", dir=manifest_path.parent)
-    tmp_path = Path(tmp_name)
+    # The temporary file is created with open(..., "x"), so it gets the mode a plain
+    # open() gives (0666 with the process umask); fsync makes the bytes durable
+    # before the rename.
+    tmp_path = manifest_path.parent / f".{manifest_path.stem}-{secrets.token_hex(8)}"
     try:
-        # mkstemp gives 0600; a manifest written by a plain open() would be
-        # 0666 & ~umask, so restore that mode before the atomic replace.
-        # NOSONAR: the umask is applied in _default_file_mode(), so the mode
-        # is never world-accessible.
-        manifest_path.parent.joinpath(tmp_path.name).chmod(_default_file_mode())
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "x", encoding="utf-8") as fh:
             fh.write(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, manifest_path)
     except BaseException:
         with contextlib.suppress(OSError):
