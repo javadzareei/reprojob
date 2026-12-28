@@ -53,6 +53,7 @@ import os
 import platform
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -61,7 +62,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -98,6 +99,8 @@ STRICT_LOCK_EXIT = 4
 MANIFEST_VERSION = 1
 # Most bytes kept in each of stdout.txt and stderr.txt.
 MAX_LOG_BYTES = 256 * 1024 * 1024
+# How long after the job's end its output may stay open in a process that could not be stopped.
+OUTPUT_DRAIN_SECONDS = 30.0
 
 # Python settings in the job's environment that are recorded in ``manifest.json``.
 JOB_PYTHON_ENV_RECORDED = ("PYTHONPATH", "PYTHONHASHSEED")
@@ -1117,6 +1120,41 @@ def job_interpreter(command: list[str]) -> str:
     return sys.executable
 
 
+# Interpreter options that decide where Python looks for modules and startup code.
+MODULE_PATH_OPTIONS = "EIPSs"
+
+
+def interpreter_options(command: list[str]) -> list[str]:
+    """Return the :data:`MODULE_PATH_OPTIONS` that a job gives its Python, such as ``["-I"]``.
+
+    Reads the options as Python does: up to the script, ``-c``, ``-m``, ``-`` or ``--``, with
+    several letters in one argument (``-Im``) and the values of ``-W`` and ``-X`` skipped. Empty
+    when ``command[0]`` is not a Python.
+    """
+    if command[0] != "{python}" and not PYTHON_NAME.match(Path(command[0]).name):
+        return []
+    found: list[str] = []
+    args = iter(command[1:])
+    for arg in args:
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        if not arg.startswith("-") or arg in ("-", "--"):
+            break
+        if arg.startswith("--"):
+            continue
+        for position, letter in enumerate(arg[1:], start=1):
+            if letter in "cm":
+                return found
+            if letter in "WX":
+                if position == len(arg) - 1:
+                    next(args, None)
+                break
+            if letter in MODULE_PATH_OPTIONS and f"-{letter}" not in found:
+                found.append(f"-{letter}")
+    return found
+
+
 # Run with -I -S: only the interpreter's own standard library is on the path, and no
 # sitecustomize.py or .pth file runs.
 INTERPRETER_PROBE = (
@@ -1132,7 +1170,8 @@ INTERPRETER_PROBE = (
 JOB_PROBE = (
     "import sys\n"
     "loaded = sys.modules.get('platform')\n"
-    "path = sys.path[:] if getattr(sys.flags, 'safe_path', False) else sys.path[1:]\n"
+    "safe = sys.flags.isolated or getattr(sys.flags, 'safe_path', False)\n"
+    "path = sys.path[:] if safe else sys.path[1:]\n"
     "sys.path[:] = sys.argv[2:]\n"
     "import email.parser, importlib.metadata as md, json\n"
     "write, dumps = sys.stdout.write, json.dumps\n"
@@ -1183,6 +1222,7 @@ def environment(
     *,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
+    options: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Inspect the Python interpreter, checked packages, lock status, and host hardware.
 
@@ -1192,6 +1232,8 @@ def environment(
     interpreter it does not get the job's environment at all. The second one gives the package versions, with
     ``PYTHONPATH`` and user site-packages as the job sees them, and what the job itself would read
     as its Python: ``python_seen_by_job`` holds that when it differs, and is ``None`` when not.
+    ``options`` are the job's own :func:`interpreter_options`; only the second probe gets them, so
+    with ``-I`` it ignores ``PYTHONPATH`` as the job does.
     """
     lock_cfg = lock_config or LockConfig()
     pins = lock_pins(root, lock_cfg.file)
@@ -1220,7 +1262,9 @@ def environment(
         and all(isinstance(entry, str) for entry in stdlib)
     ):
         interp = {key: answer[key] for key in interp}
-        job = _probe_lines([python, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd)
+        job = _probe_lines(
+            [python, *options, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd
+        )
         if job and isinstance(job[0], dict):
             found = {p: job[0].get(p) for p in checked_packages}
             packages = {p: v if isinstance(v, str) else None for p, v in found.items()}
@@ -1441,15 +1485,36 @@ def _write_log(dst: IO[bytes], data: bytes, state: dict[str, Any]) -> None:
         state["log_error"] = f"writing the job's output failed: {exc}"
 
 
-def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any]) -> None:
+def _chunks(src: IO[bytes], stop: threading.Event) -> Iterator[bytes]:
+    """Yield what an unbuffered pipe holds until it ends or, on POSIX, until ``stop`` is set.
+
+    Windows cannot wait on a pipe with a time limit, so there a read waits for the pipe itself.
+    """
+    if os.name == "posix":
+        # Poll needs no file descriptor of its own, so it also works when none is left.
+        with selectors.PollSelector() as ready:
+            ready.register(src, selectors.EVENT_READ)
+            while not stop.is_set():
+                if ready.select(timeout=0.5):
+                    if not (chunk := src.read(65536)):
+                        return
+                    yield chunk
+    else:
+        while not stop.is_set() and (chunk := src.read(65536)):
+            yield chunk
+
+
+def _pump(
+    src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any], stop: threading.Event
+) -> None:
     """Copy ``src`` to ``dst`` until ``limit`` bytes are written, then read and drop the rest.
 
     A failed write does not stop the reading: a job whose output nobody reads blocks on a
-    full pipe until its timeout.
+    full pipe until its timeout. Setting ``stop`` does, see :func:`_chunks`.
     """
     written = 0
     try:
-        while chunk := src.read(65536):
+        for chunk in _chunks(src, stop):
             room = limit - written
             if room > 0:
                 _write_log(dst, chunk[:room], state)
@@ -1704,10 +1769,12 @@ def _execute(
     processes, ``report["unstopped"]`` says whether any could not be stopped, and
     ``report["unchecked"]`` says that Linux would not let this process adopt them. A process
     that was already a subreaper stays one. Other systems stop only the job's process group.
+    ``report["held"]`` says that something still had the job's output open
+    :data:`OUTPUT_DRAIN_SECONDS` after the job ended; the logs then end there.
     """
     if report is None:
         report = {}
-    report.update(escaped=0, unstopped=False, unchecked=False)
+    report.update(escaped=0, unstopped=False, unchecked=False, held=False)
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
     adopting = _subreaper_enter()
@@ -1727,6 +1794,7 @@ def _execute(
                     cwd=cwd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    bufsize=0,
                     env=env,
                     start_new_session=(os.name == "posix"),
                 )
@@ -1736,8 +1804,11 @@ def _execute(
                 code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
                 return code, False, False, state["log_error"], launch_error_text(exc)
             assert proc.stdout is not None and proc.stderr is not None
+            stop_reading = threading.Event()
             pumps = [
-                threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
+                threading.Thread(
+                    target=_pump, args=(stream, dst, max_log_bytes, state, stop_reading), daemon=True
+                )
                 for stream, dst in ((proc.stdout, so), (proc.stderr, se))
             ]
             for t in pumps:
@@ -1766,11 +1837,18 @@ def _execute(
                 escaped, all_stopped = adopter.stop()
                 report.update(escaped=escaped, unstopped=not all_stopped)
                 stopped_leftovers = stopped_leftovers or escaped > 0
+            # A process outside the job's group can keep a pipe open; do not wait on it forever.
+            deadline = time.monotonic() + OUTPUT_DRAIN_SECONDS
             for t in pumps:
-                # A process outside the job's group can keep a pipe open; do not wait on it forever.
-                t.join(timeout=30)
-            proc.stdout.close()
-            proc.stderr.close()
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+            report["held"] = any(t.is_alive() for t in pumps)
+            stop_reading.set()
+            for t, stream in zip(pumps, (proc.stdout, proc.stderr), strict=True):
+                t.join(timeout=5)
+                # Never close a stream that a thread still reads (Windows): that could block, or
+                # hand the thread another file with the same number.
+                if not t.is_alive():
+                    stream.close()
             if stopped_leftovers:
                 _write_log(se, b"reprojob: stopped processes the job left running\n", state)
             if state["truncated"]:
@@ -1919,6 +1997,12 @@ def run(
             )
         if stop_report.get("unstopped"):
             post_errors.append("processes the job started could not all be stopped")
+        if stop_report.get("held"):
+            post_errors.append(
+                "a process the job left running still had the job's output open "
+                f"{OUTPUT_DRAIN_SECONDS:g} seconds after the job ended; it was not waited for, so "
+                "the logs and the files it was writing may be incomplete"
+            )
         if stop_report.get("unchecked"):
             post_errors.append(
                 "could not check for processes the job left running in other sessions "
@@ -2008,7 +2092,12 @@ def run(
             if not any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"])
         )
         env_info = environment(
-            root, job_interpreter(spec["command"]), lock_cfg, env=env, cwd=work_cwd
+            root,
+            job_interpreter(spec["command"]),
+            lock_cfg,
+            env=env,
+            cwd=work_cwd,
+            options=interpreter_options(spec["command"]),
         )
         # Variables that change which code a job imports or how it hashes: recorded so a
         # rerun can tell whether it used the same setting (None means it was not set).

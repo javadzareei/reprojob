@@ -248,6 +248,71 @@ class StrictRunTest(unittest.TestCase):
                 info = run_mod.environment(self.root, sys.executable, lock, env={**base, **extra}, cwd=cwd)
                 self.assertEqual(info["packages"], {"shadow-pkg": expected})
 
+    def test_the_job_probe_gets_the_interpreter_options_of_the_job(self) -> None:
+        fake = "python_version = python_implementation = lambda: 'FAKE'\n"
+        for options, sees_it in (
+            (["-I"], False),
+            (["-E"], False),
+            (["-B", "-X", "utf8", "-uI"], False),
+            (["-B"], True),
+            (["-P", "-s"], True),
+        ):
+            for python in ("{python}", sys.executable):
+                with self.subTest(options=options, python=python):
+                    self._shim_job({"platform.py": fake}, command=[python, *options, "job.py"])
+                    code, m, _ = self._run("shim", strict=True)
+                    seen = {"python": "FAKE", "implementation": "FAKE"} if sees_it else None
+                    self.assertEqual(m["environment"]["python_seen_by_job"], seen)
+                    problems = ["interpreter_mismatch"] if sees_it else []
+                    self.assertEqual((code, m["strict_lock_problems"]), (4 if sees_it else 0, problems))
+
+    def test_isolated_mode_still_shows_startup_code_of_the_environment(self) -> None:
+        venv.create(self.tmp / "env", with_pip=False, symlinks=os.name != "nt")
+        folder = "Scripts" if os.name == "nt" else "bin"
+        python = next((self.tmp / "env" / folder).glob("python*"))
+        site = next((self.tmp / "env").rglob("site-packages"))
+        (site / "startup.pth").write_text(
+            "import platform; platform.python_version = lambda: '9.9.9'\n", encoding="utf-8"
+        )
+        info = run_mod.environment(self.root, str(python), options=["-I"])
+        self.assertEqual(info["python_seen_by_job"]["python"], "9.9.9")
+        info = run_mod.environment(self.root, str(python), options=["-I", "-S"])
+        self.assertIsNone(info["python_seen_by_job"])
+
+    def test_an_isolated_job_does_not_match_a_package_that_only_its_path_has(self) -> None:
+        dist = self.tmp / "vendor" / "shadow_pkg-1.0.dist-info"
+        dist.mkdir(parents=True)
+        (dist / "METADATA").write_text("Name: shadow-pkg\nVersion: 1.0\n", encoding="utf-8")
+        lock = LockConfig(packages=("shadow-pkg",))
+        env = {**os.environ, "PYTHONPATH": str(self.tmp / "vendor")}
+        for options, expected in (([], "1.0"), (["-I"], None)):
+            info = run_mod.environment(self.root, sys.executable, lock, env=env, options=options)
+            self.assertEqual(info["packages"], {"shadow-pkg": expected})
+
+    def test_interpreter_options(self) -> None:
+        cases: list[tuple[list[str], list[str]]] = [
+            (["{python}", "job.py", "-I"], []),
+            (["{python}", "-I", "job.py", "-S"], ["-I"]),
+            (["python3", "-sE", "-I", "-I", "job.py"], ["-s", "-E", "-I"]),
+            (["python3.12", "-Im", "mod", "-S"], ["-I"]),
+            (["{python}", "-mI", "-S"], []),
+            (["{python}", "-c", "-I", "-S"], []),
+            (["{python}", "-cI", "-S"], []),
+            (["{python}", "-W", "-I", "-S", "job.py"], ["-S"]),
+            (["{python}", "-WI", "-XI", "-P", "job.py"], ["-P"]),
+            (["{python}", "-BX", "-I", "-E", "job.py"], ["-E"]),
+            (["{python}", "--check-hash-based-pycs", "always", "-S", "job.py"], ["-S"]),
+            (["{python}", "-S", "-", "-I"], ["-S"]),
+            (["{python}", "-S", "--", "-I"], ["-S"]),
+            (["{python}", "", "-I"], []),
+            (["{python}"], []),
+            (["{python}", "-X"], []),
+            (["sh", "-I", "job.py"], []),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(run_mod.interpreter_options(command), expected)
+
     def test_nothing_is_reported_without_a_shim(self) -> None:
         _, m, _ = self._run("matches")
         self.assertIsNone(m["environment"]["python_seen_by_job"])
