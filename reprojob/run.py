@@ -61,7 +61,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -1117,6 +1117,41 @@ def job_interpreter(command: list[str]) -> str:
     return sys.executable
 
 
+# Interpreter options that decide where Python looks for modules and startup code.
+MODULE_PATH_OPTIONS = "EIPSs"
+
+
+def interpreter_options(command: list[str]) -> list[str]:
+    """Return the :data:`MODULE_PATH_OPTIONS` that a job gives its Python, such as ``["-I"]``.
+
+    Reads the options as Python does: up to the script, ``-c``, ``-m``, ``-`` or ``--``, with
+    several letters in one argument (``-Im``) and the values of ``-W`` and ``-X`` skipped. Empty
+    when ``command[0]`` is not a Python.
+    """
+    if command[0] != "{python}" and not PYTHON_NAME.match(Path(command[0]).name):
+        return []
+    found: list[str] = []
+    args = iter(command[1:])
+    for arg in args:
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        if not arg.startswith("-") or arg in ("-", "--"):
+            break
+        if arg.startswith("--"):
+            continue
+        for position, letter in enumerate(arg[1:], start=1):
+            if letter in "cm":
+                return found
+            if letter in "WX":
+                if position == len(arg) - 1:
+                    next(args, None)
+                break
+            if letter in MODULE_PATH_OPTIONS and f"-{letter}" not in found:
+                found.append(f"-{letter}")
+    return found
+
+
 # Run with -I -S: only the interpreter's own standard library is on the path, and no
 # sitecustomize.py or .pth file runs.
 INTERPRETER_PROBE = (
@@ -1183,6 +1218,7 @@ def environment(
     *,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
+    options: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Inspect the Python interpreter, checked packages, lock status, and host hardware.
 
@@ -1192,6 +1228,8 @@ def environment(
     interpreter it does not get the job's environment at all. The second one gives the package versions, with
     ``PYTHONPATH`` and user site-packages as the job sees them, and what the job itself would read
     as its Python: ``python_seen_by_job`` holds that when it differs, and is ``None`` when not.
+    ``options`` are the job's own :func:`interpreter_options`; only the second probe gets them, so
+    with ``-I`` it ignores ``PYTHONPATH`` as the job does.
     """
     lock_cfg = lock_config or LockConfig()
     pins = lock_pins(root, lock_cfg.file)
@@ -1220,7 +1258,9 @@ def environment(
         and all(isinstance(entry, str) for entry in stdlib)
     ):
         interp = {key: answer[key] for key in interp}
-        job = _probe_lines([python, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd)
+        job = _probe_lines(
+            [python, *options, "-c", JOB_PROBE, json.dumps(checked_packages), *stdlib], env, cwd
+        )
         if job and isinstance(job[0], dict):
             found = {p: job[0].get(p) for p in checked_packages}
             packages = {p: v if isinstance(v, str) else None for p, v in found.items()}
@@ -2008,7 +2048,12 @@ def run(
             if not any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"])
         )
         env_info = environment(
-            root, job_interpreter(spec["command"]), lock_cfg, env=env, cwd=work_cwd
+            root,
+            job_interpreter(spec["command"]),
+            lock_cfg,
+            env=env,
+            cwd=work_cwd,
+            options=interpreter_options(spec["command"]),
         )
         # Variables that change which code a job imports or how it hashes: recorded so a
         # rerun can tell whether it used the same setting (None means it was not set).
