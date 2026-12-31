@@ -9,7 +9,15 @@ Run a job, get a manifest that proves what ran: hashes of inputs, outputs and en
 
 ![Terminal recording: reprojob runs the smoke job and its manifest shows the exit code, the stdout check and SHA-256 hashes of inputs and results](https://raw.githubusercontent.com/javadzareei/reprojob/main/docs/demo/quickstart.gif)
 
-<sub>A real run of the offline quick start on the repository's synthetic example data. To redraw it after a change, run `vhs docs/demo/quickstart.tape` from the repository root ([VHS](https://github.com/charmbracelet/vhs)).</sub>
+<sub>A real run of the offline quick start, on made-up data.</sub>
+
+```bash
+pip install reprojob
+reprojob new train --path src -- python src/train.py   # turn a command you already run into a job
+reprojob run train                                     # run it and write manifest.json
+```
+
+Run both commands from the root of your Git repository. Python 3.11.4 or newer, no other packages.
 
 ## Why reprojob?
 
