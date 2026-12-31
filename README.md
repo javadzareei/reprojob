@@ -17,7 +17,7 @@ reprojob new train --path src -- python src/train.py   # turn a command you alre
 reprojob run train                                     # run it and write manifest.json
 ```
 
-Run both commands from the root of your Git repository. Python 3.11.4 or newer, no other packages.
+Run both commands from the root of your own Git repository, with your folder and script in place of `src` and `src/train.py`. Python 3.11.4 or newer, no other packages.
 
 ## Why reprojob?
 
