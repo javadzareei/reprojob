@@ -6,7 +6,7 @@
 
 ## Signing in GitHub Actions
 
-[examples/workflows/compute.yml](../examples/workflows/compute.yml) shows how to opt in (`attest: true`) for runs on GitHub-hosted or self-hosted runners. It signs in a job of its own:
+[`examples/workflows/compute.yml`](https://github.com/javadzareei/reprojob/blob/main/examples/workflows/compute.yml) shows how to opt in (`attest: true`) for runs on GitHub-hosted or self-hosted runners. It signs in a job of its own:
 
 1. `run` executes your code with `reprojob run` and uploads the run directory as an artifact. It has read permissions only.
 2. `sign` starts only with `attest: true` and only after `run` has succeeded. It has the permissions `id-token: write` and `attestations: write`, checks out nothing, and starts no program from your repository or from the run. It downloads the artifact, lets `reprojob attest` check every file against `manifest.json` again, and hands the files to `actions/attest` (pinned by commit SHA). The two attestation files are uploaded as a second artifact, `attestation-<job>-<backend>-<run id>`.
