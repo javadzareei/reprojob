@@ -4,6 +4,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/reprojob)](https://pypi.org/project/reprojob/)
 [![CI](https://github.com/javadzareei/reprojob/actions/workflows/ci.yml/badge.svg)](https://github.com/javadzareei/reprojob/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/javadzareei/reprojob/blob/main/LICENSE)
+> Documentation: https://javadzareei.github.io/reprojob/ (built from `docs/`; the site itself is not published yet)
 
 Run a job, get a manifest that proves what ran: hashes of inputs, outputs and environment. Jobs run locally, on a GitHub Actions runner, or offloaded to a free private Kaggle kernel, with no runtime dependencies outside the Python standard library.
 

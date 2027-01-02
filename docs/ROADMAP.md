@@ -19,7 +19,7 @@
 
 ## Additional contribution ideas
 
-See the [root roadmap](../ROADMAP.md) for the review's good first issues.
+See the [root roadmap](https://github.com/javadzareei/reprojob/blob/main/ROADMAP.md) for the review's good first issues.
 
 1. **Publish a JSON Schema for job specs**: Create `schemas/job.schema.json` matching `reprojob/run.py`'s `KNOWN_JOB_KEYS` and add a test verifying that all files under `examples/jobs/` conform to it (either via a lightweight stdlib validator or by skipping optional `jsonschema` validation when `jsonschema` is not installed, so `python -m unittest` stays green with no extra dependencies).
 2. **Support `--json` flag on `reprojob run --list` and `reprojob fetch`**: Emit machine-readable JSON output to stdout while keeping human-readable output as the default.

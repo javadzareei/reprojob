@@ -1,0 +1,1073 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Run a job, get a manifest that proves what ran: hashes of inputs, outputs and environment">
+      
+      
+      
+        <link rel="canonical" href="https://javadzareei.github.io/reprojob/DESIGN/">
+      
+      
+      
+      
+        <link rel="prev" href="./..">
+      
+      
+        <link rel="next" href="../ROADMAP/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.1.8">
+    
+    
+      
+        <title>Design and architecture - reprojob</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.537d608f.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce((e,t)=>(e<<5)-e+t.charCodeAt(0),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="./.." title="reprojob" class="md-header__button md-logo" aria-label="reprojob" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            reprojob
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Design and architecture
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/javadzareei/reprojob" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    javadzareei/reprojob
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="./.." title="reprojob" class="md-nav__button md-logo" aria-label="reprojob" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    reprojob
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/javadzareei/reprojob" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    javadzareei/reprojob
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="./.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Design and architecture
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Design and architecture
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-overview" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Architecture Overview
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#job-specification-schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Job Specification Schema
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Job Specification Schema">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#path-safety-invariants-safe_relpath" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Path Safety Invariants (<code>safe_relpath</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifest-schema-manifestjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Manifest Schema (<code>manifest.json</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#lock-aware-exact-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lock-Aware Exact Checks
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#data-branch-lifecycle-fetch-and-mount_data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Data Branch Lifecycle (<code>fetch</code> and <code>mount_data</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#offline-kaggle-kernel-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Offline Kaggle Kernel Lifecycle
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#verified-private-dataset-publishing" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Verified Private Dataset Publishing
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Roadmap
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Specifications
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Specifications
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../attestation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Attestation
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../attestation-v1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Attestation v1
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Plans
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Plans
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../upgrades/signed-provenance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Signed provenance
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#architecture-overview" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Architecture Overview
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#job-specification-schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Job Specification Schema
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Job Specification Schema">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#path-safety-invariants-safe_relpath" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Path Safety Invariants (<code>safe_relpath</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#manifest-schema-manifestjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Manifest Schema (<code>manifest.json</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#lock-aware-exact-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Lock-Aware Exact Checks
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#data-branch-lifecycle-fetch-and-mount_data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Data Branch Lifecycle (<code>fetch</code> and <code>mount_data</code>)
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#offline-kaggle-kernel-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Offline Kaggle Kernel Lifecycle
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#verified-private-dataset-publishing" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Verified Private Dataset Publishing
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+    <a href="https://github.com/javadzareei/reprojob/edit/main/docs/DESIGN.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <span aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-file-pen" viewBox="0 0 24 24"><path d="M12.659 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v9.34"/><path d="M14 2v5a1 1 0 0 0 1 1h5M10.378 12.622a1 1 0 0 1 3 3.003L8.36 20.637a2 2 0 0 1-.854.506l-2.867.837a.5.5 0 0 1-.62-.62l.836-2.869a2 2 0 0 1 .506-.853z"/></svg>
+      </span>
+      <span class="md-visually-hidden">Edit this page</span>
+    </a>
+  
+  
+
+
+<h1 id="reprojob-design">reprojob Design<a class="headerlink" href="#reprojob-design" title="Permanent link">&para;</a></h1>
+<p>This document describes the architecture, schemas, and security invariants of <code>reprojob</code>.</p>
+<h2 id="architecture-overview">Architecture Overview<a class="headerlink" href="#architecture-overview" title="Permanent link">&para;</a></h2>
+<p><code>reprojob</code> is intentionally split into five focused standard-library modules plus a thin CLI dispatcher:</p>
+<ol>
+<li><strong><code>reprojob.config</code></strong> — Typed configuration dataclasses (<code>ReprojobConfig</code>, <code>LockConfig</code>, <code>DataConfig</code>, <code>KaggleConfig</code>, <code>PublishConfig</code>) loaded from <code>reprojob.toml</code>, <code>reprojob.json</code>, <code>[tool.reprojob]</code> in <code>pyproject.toml</code>, <code>REPROJOB_CONFIG</code>, or embedded <code>BUNDLE_INFO.json</code> inside an offline Kaggle bundle.</li>
+<li><strong><code>reprojob.run</code></strong> — Declarative job spec loader, path validator (<code>safe_relpath</code>), lock-aware environment probe, isolated working-copy execution, before/after SHA-256 snapshotting, and <code>manifest.json</code> writer.</li>
+<li><strong><code>reprojob.fetch</code></strong> — Streaming <code>git archive</code> fetcher for separate Git branches used only to store versioned datasets ("data branches"), extracting them cleanly into a local folder via atomic staging-directory swaps so stale files never survive a re-fetch and the main working tree is never checked out onto a data branch.</li>
+<li><strong><code>reprojob.kaggle</code></strong> — Deterministic POSIX PAX <code>tar.gz</code> offline bundler (a portable tar archive written with fixed timestamps and permissions so identical inputs always produce the same <code>.tar.gz</code> hash, packing committed repository files plus the <code>reprojob</code> runtime modules into one self-extracting Python script), asynchronous submit/status/collect protocol (exit <code>75</code>, the Unix <code>EX_TEMPFAIL</code> convention meaning "still pending — try again later"), and strict result verification.</li>
+<li><strong><code>reprojob.publish</code></strong> — <code>SHA256SUMS</code> + required licence/terms file verifier, GitHub Actions OIDC (OpenID Connect) short-lived token exchange for Hugging Face Trusted Publishers (removing the need for long-lived API secrets), and private-only dataset mirroring to Hugging Face and Kaggle without mutating the input folder.</li>
+<li><strong><code>reprojob.cli</code></strong> — Unified <code>reprojob</code> entry point routing <code>run</code>, <code>fetch</code>, <code>kaggle</code>, and <code>publish</code>.</li>
+</ol>
+<p>Optional third-party SDKs (<code>kaggle</code>, <code>huggingface_hub</code>) are imported lazily only inside the network-facing functions that require them.</p>
+<h2 id="job-specification-schema">Job Specification Schema<a class="headerlink" href="#job-specification-schema" title="Permanent link">&para;</a></h2>
+<p>Each job lives at <code>&lt;jobs_dir&gt;/&lt;job&gt;.json</code>, where <code>&lt;job&gt;</code> matches <code>^[a-z0-9][a-z0-9-]{0,40}$</code>. Unknown keys are rejected.</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Type</th>
+<th>Required</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>description</code></td>
+<td><code>string</code></td>
+<td>Yes</td>
+<td>Non-empty summary of the job</td>
+</tr>
+<tr>
+<td><code>paths</code></td>
+<td><code>list[string]</code></td>
+<td>Yes</td>
+<td>Non-empty list of safe repository-relative files or directories to copy into <code>work/</code></td>
+</tr>
+<tr>
+<td><code>workdir</code></td>
+<td><code>string</code></td>
+<td>Yes</td>
+<td>Safe repository-relative <strong>directory</strong> inside one of <code>paths</code></td>
+</tr>
+<tr>
+<td><code>command</code></td>
+<td><code>list[string]</code></td>
+<td>Yes</td>
+<td>Non-empty argv list; <code>{python}</code> expands to <code>sys.executable</code></td>
+</tr>
+<tr>
+<td><code>timeout_minutes</code></td>
+<td><code>int</code></td>
+<td>Yes</td>
+<td>Integer from <code>1</code> to <code>720</code></td>
+</tr>
+<tr>
+<td><code>timeout_grace_seconds</code></td>
+<td><code>number</code></td>
+<td>No</td>
+<td>Grace period in seconds (<code>0</code> to <code>3600</code>, default <code>5.0</code> from project config) between <code>SIGTERM</code> and <code>SIGKILL</code> on POSIX timeout</td>
+</tr>
+<tr>
+<td><code>env</code></td>
+<td><code>dict[string, string]</code></td>
+<td>No</td>
+<td>Extra environment variables set for the job's process</td>
+</tr>
+<tr>
+<td><code>pass_env</code></td>
+<td><code>list[string]</code></td>
+<td>No</td>
+<td>Names of variables to pass through from the caller's environment. A job inherits only a short allow-list (<code>PATH</code>, <code>HOME</code>, locale, temp dirs, Python and thread-count settings, Windows system variables) plus the names listed here; tokens such as <code>GH_TOKEN</code>, <code>KAGGLE_API_TOKEN</code> or <code>HF_TOKEN</code> reach a job only if it names them</td>
+</tr>
+<tr>
+<td><code>expect_stdout</code></td>
+<td><code>string</code></td>
+<td>No</td>
+<td>Safe relative path inside <code>paths</code> that <code>stdout.txt</code> must match byte-for-byte</td>
+</tr>
+<tr>
+<td><code>expect_sha256</code></td>
+<td><code>dict[string, string]</code></td>
+<td>No</td>
+<td>Map of relative output paths to 64-char lower-case SHA-256 digests (rejected at load time if any path matches <code>results_exclude</code>)</td>
+</tr>
+<tr>
+<td><code>results_exclude</code></td>
+<td><code>list[string]</code></td>
+<td>No</td>
+<td>Glob patterns (<code>fnmatch.fnmatch</code> on relative POSIX paths, where <code>*</code> matches <code>/</code>) of changed/new files omitted from <code>results/</code></td>
+</tr>
+<tr>
+<td><code>data_branches</code></td>
+<td><code>list[string]</code></td>
+<td>No</td>
+<td>Read-only Git data branches to mount under <code>&lt;data_dir&gt;/&lt;branch&gt;/</code></td>
+</tr>
+<tr>
+<td><code>allowed_data_branches</code></td>
+<td><code>list[string]</code></td>
+<td>No</td>
+<td>Per-job allowlist used only when project config does not define an allowlist</td>
+</tr>
+<tr>
+<td><code>data_mode</code></td>
+<td><code>string</code></td>
+<td>No</td>
+<td><code>"symlink"</code> (default), <code>"hardlink"</code>, or <code>"copy"</code></td>
+</tr>
+<tr>
+<td><code>lock</code></td>
+<td><code>object</code></td>
+<td>No</td>
+<td>Per-job overrides for <code>file</code>, <code>python_prefix</code>, <code>implementation</code>, <code>packages</code></td>
+</tr>
+<tr>
+<td><code>kaggle</code></td>
+<td><code>object</code></td>
+<td>No</td>
+<td>Kaggle overrides: <code>timeout_minutes</code>, <code>slug_prefix</code>, <code>result_dir</code>, <code>enable_gpu</code>, <code>enable_tpu</code>, <code>enable_internet</code>, <code>dataset_sources</code>, <code>competition_sources</code>, <code>kernel_sources</code>, <code>model_sources</code> (<code>&lt;slug_prefix&gt;-&lt;job&gt;</code> must be <code>5</code> to <code>50</code> characters)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="path-safety-invariants-safe_relpath">Path Safety Invariants (<code>safe_relpath</code>)<a class="headerlink" href="#path-safety-invariants-safe_relpath" title="Permanent link">&para;</a></h3>
+<p>Every repository-relative path in a job spec, configuration (<code>jobs_dir</code>, <code>lock.file</code>, <code>data.dir</code>, <code>publish.required_files</code>, <code>publish.meta_files</code>, <code>publish.meta_dirs</code>), or verification manifest must satisfy:</p>
+<ul>
+<li>Non-empty string with no leading <code>/</code> or <code>~</code> and no <code>\</code></li>
+<li>Normalized POSIX path is not empty and not <code>.</code> (rejecting <code>.</code>, <code>./</code>, <code>./.</code>). Because <code>workdir</code> cannot be <code>.</code>, commands that need to run from the repository root should set <code>workdir</code> to a subfolder inside <code>paths</code> and change directory to <code>..</code> (as shown in <code>examples/jobs/unit-tests.json</code>).</li>
+<li>Contains no <code>..</code> component and no <code>.git</code> component</li>
+</ul>
+<p>Additionally, <code>reprojob run</code> refuses symlinks anywhere in <code>spec["paths"]</code>, requires <code>--out</code> to stay outside <code>spec["paths"]</code> and mounted data branch directories, validates <code>workdir</code> and <code>expect_stdout</code> upfront, captures pre-run <code>git_commit</code>, <code>inputs_dirty</code>, and <code>expect_stdout</code> bytes before copying/executing, runs timeouts against the child's process group on POSIX (<code>start_new_session=True</code>, sending <code>SIGTERM</code>, waiting up to <code>timeout_grace_seconds</code>, then <code>SIGKILL</code>), stops any process the job left running in that group before taking the result snapshot (and notes it in <code>stderr.txt</code>; a process that starts its own session is not reached), and uses a unique per-run suffix when <code>--out</code> is omitted.</p>
+<p>Every Git command <code>reprojob</code> runs ignores system and global Git config (<code>GIT_CONFIG_NOSYSTEM=1</code>, <code>GIT_CONFIG_GLOBAL</code> set to the null device), never prompts for credentials, and passes <code>-c core.fsmonitor=false -c protocol.ext.allow=never</code>. Set <code>REPROJOB_GIT_CONFIG=inherit</code> to use your global and system config again. <code>git_commit</code> and <code>inputs_dirty</code> come from Git whenever <code>--root</code> is a Git checkout; <code>BUNDLE_INFO.json</code> is used only inside an extracted bundle that has no <code>.git</code>. After the copy, the copied inputs are compared with the commit once more; that check reads line-ending and filter attributes from the copy and from the checkout (also a <code>.gitattributes</code> above <code>--root</code>), and it does not look inside submodules.</p>
+<h2 id="manifest-schema-manifestjson">Manifest Schema (<code>manifest.json</code>)<a class="headerlink" href="#manifest-schema-manifestjson" title="Permanent link">&para;</a></h2>
+<p>Every <code>reprojob run</code> writes <code>&lt;out&gt;/manifest.json</code> (<code>manifest_version: 1</code>) together with <code>stdout.txt</code>, <code>stderr.txt</code>, and <code>results/</code>:</p>
+<ul>
+<li>Provenance: <code>job</code>, <code>job_file_sha256</code>, <code>job_spec</code> (written verbatim — never put secrets in <code>job_spec.env</code>), <code>command</code>, <code>git_commit</code>, <code>inputs_dirty</code>, <code>data_branches</code>, <code>data_inputs</code> (per-branch verified inventory summary: <code>commit</code>, <code>files</code>, <code>symlinks</code>, <code>inventory_sha256</code>), <code>data_mode</code></li>
+<li>Timing and outcome: <code>started_utc</code>, <code>finished_utc</code>, <code>wall_seconds</code>, <code>exit_code</code> (<code>128 + N</code> for a job killed by signal N), <code>signal</code> (N, or <code>null</code>), <code>timed_out</code>, <code>launch_error</code> (why the command could not be started, such as <code>Exec format error (ENOEXEC)</code>, with no path in it; <code>null</code> when it started; the run then exits <code>126</code>, or <code>127</code> when the command was not found), <code>output_truncated</code> (a stream passed the 256 MiB cap), <code>post_run_error</code> (an error after the job ended, such as data that changed during the run, a job log that could not be written, a process that kept the job's output open, or a failure while recording results; the manifest is still written and the run exits <code>2</code>)</li>
+<li>Environment: <code>interpreter</code> (the Python the lock probe ran), <code>python</code>, <code>implementation</code>, <code>python_seen_by_job</code> (<code>null</code> when it is the same; see below), <code>packages</code>, <code>lock_file</code>, <code>lock_file_sha256</code>, <code>lock_python_prefix</code>, <code>lock_packages</code>, <code>matches_lock</code>, <code>platform</code>, <code>machine</code>, <code>cpus</code>, <code>cpu_model</code>, <code>mem_total_mb</code>, <code>backend</code>, <code>github_run</code>, <code>codespace</code>, <code>job_python_env</code> (the job's <code>PYTHONPATH</code> and <code>PYTHONHASHSEED</code>, <code>null</code> when unset)</li>
+<li>Integrity: <code>inputs</code> (<code>files</code>, <code>directories</code>, <code>sha256_of_listing</code>, <code>digests</code>), <code>results</code> (<code>path</code>, <code>sha256</code>, <code>bytes</code>, <code>status</code>; a file whose only change is its execute bit counts as <code>changed</code>), <code>result_symlinks</code> (<code>path</code>, <code>target</code>, <code>status</code> for symlinks the job left in <code>work/</code>; they are recorded, never followed or copied), <code>result_directories</code> (new directories), <code>results_excluded</code>, <code>removed_inputs</code> (files and directories), <code>stdout_sha256</code>, <code>stderr_sha256</code></li>
+<li>Exact checks: <code>stdout_matches_expected</code>, <code>expected_sha256</code>, <code>expected_sha256_all_ok</code>, <code>exact_checks_enforced</code></li>
+<li>Strict mode: <code>strict</code> (whether <code>--strict</code> was passed) and <code>strict_lock_problems</code> (<code>null</code> without <code>--strict</code>, and also when recording the results failed (<code>post_run_error</code>); otherwise the list of reasons the run cannot show it matched the lock, empty when it did)</li>
+</ul>
+<h2 id="lock-aware-exact-checks">Lock-Aware Exact Checks<a class="headerlink" href="#lock-aware-exact-checks" title="Permanent link">&para;</a></h2>
+<p>Byte-exact reproducibility checks (<code>expect_stdout</code> and <code>expect_sha256</code>) are sensitive to Python version and native library builds. When <code>[lock]</code> configures a lockfile or Python prefix:</p>
+<ul>
+<li><strong>Lockfile format</strong>: <code>[lock].file</code> must exist on disk when configured (missing lockfiles raise <code>JobError</code> / exit <code>2</code>) and parses plain <code>requirements.lock</code> / <code>requirements.txt</code> lines of the form <code>&lt;package&gt;==&lt;version&gt;</code> or <code>&lt;package&gt;[extras]==&lt;version&gt;</code> (normalizing names per PEP 503; blank lines, <code>#</code> comments, and <code>--hash=...</code> continuation lines are ignored). Every package listed in <code>lock.packages</code> must be pinned in <code>[lock].file</code> for <code>matches_lock</code> to be <code>True</code>. <code>uv.lock</code>, <code>poetry.lock</code>, and PEP 508 environment-marker evaluation are not parsed yet.</li>
+<li><strong>Probe</strong>: <code>python</code>, <code>implementation</code> and <code>packages</code> come from the job's own Python (<code>command[0]</code> when it names a Python such as <code>python3</code> or <code>.venv/bin/python</code>, otherwise reprojob's interpreter), run with the job's environment in its <code>workdir</code>. Two processes answer. The first is isolated (<code>-I -S</code>) and gives <code>python</code> and <code>implementation</code>, so a <code>platform.py</code> or <code>sitecustomize.py</code> on the job's <code>PYTHONPATH</code> cannot change them. The second gets the options <code>-E</code>, <code>-I</code>, <code>-P</code>, <code>-s</code> and <code>-S</code> that the job gives its Python, so with <code>-I</code> it ignores <code>PYTHONPATH</code> too. It gives <code>packages</code>, where <code>PYTHONPATH</code>, user site-packages and virtual environments count as they do for the job; it loads the modules that it needs from the standard library first. It also reads the version and the implementation the way the job would. When that differs from the first answer, <code>python_seen_by_job</code> holds what the job would see, <code>run --strict</code> lists <code>interpreter_mismatch</code>, and <code>verify</code> and <code>attest</code> warn (and fail with <code>--strict</code>). Both probes run without <code>LD_PRELOAD</code>, <code>LD_AUDIT</code> and <code>DYLD_INSERT_LIBRARIES</code>, which could answer in place of the interpreter; the job itself keeps them, and <code>job_spec.env</code> shows those that the job file sets. For <code>{python}</code>, reprojob's own interpreter, the first probe does not get the job's environment at all. A <code>platform.py</code> beside the job's script is not looked at, because the probes leave the script's folder out.</li>
+<li><strong>What the probes cannot show</strong>: they trust the program that the command names. When <code>command[0]</code> is not <code>{python}</code>, a script or another program called <code>python3</code>, which a <code>PATH</code> in the job's <code>env</code> can choose, can answer anything, also with <code>--strict</code>, and so can a libpython that <code>LD_LIBRARY_PATH</code> or <code>DYLD_LIBRARY_PATH</code> puts in place of the real one. Use <code>{python}</code> when the recorded version has to be right. <code>packages</code> is what a process with the job's environment finds, so package metadata or startup code on the job's path can change it. A job also runs as your user: it can change the interpreter's own files, which no probe can show. An interpreter that starts only with <code>PYTHONHOME</code> is recorded as <code>null</code>, because <code>-I</code> ignores that variable.</li>
+<li>If <code>environment.matches_lock</code> is <code>True</code> (or <code>None</code> when no lock check is configured), <code>exact_checks_enforced</code> is <code>True</code> and a mismatch changes exit code <code>0</code> to <code>3</code>.</li>
+<li>If <code>environment.matches_lock</code> is <code>False</code> (for example, inside a Kaggle container with a different Python or library version), <code>exact_checks_enforced</code> is <code>False</code>: mismatches are still recorded in <code>manifest.json</code>, but exit code <code>0</code> is preserved.</li>
+<li><code>reprojob run --strict</code> (for CI) turns a job's exit <code>0</code>, or <code>3</code>, into <code>4</code> when no lock file is configured, <code>command[0]</code> is not a Python (<code>interpreter_unknown</code>: the probe would only see reprojob's own interpreter), or the runtime differs from the lock, and lists the reasons in <code>strict_lock_problems</code>. A job's own non-zero exit, a timeout and a post-run error keep their codes.</li>
+</ul>
+<h2 id="data-branch-lifecycle-fetch-and-mount_data">Data Branch Lifecycle (<code>fetch</code> and <code>mount_data</code>)<a class="headerlink" href="#data-branch-lifecycle-fetch-and-mount_data" title="Permanent link">&para;</a></h2>
+<ol>
+<li><code>reprojob fetch</code> performs a shallow fetch (<code>--depth 1</code>, rejecting <code>-</code>-prefixed remotes and passing <code>--</code> before the remote name) of each configured remote ref into <code>&lt;ref_prefix&gt;/&lt;branch&gt;</code> (appending optional tokens to existing <code>GIT_CONFIG_*</code> entries via <code>GIT_CONFIG_COUNT</code>, never CLI arguments) and dereferences <code>&lt;local_ref&gt;^{commit}</code> to a 40-hex commit SHA.</li>
+<li><code>git archive --format=tar &lt;commit&gt;</code> (using the resolved commit SHA, never the mutable ref) is streamed directly into <code>tarfile.open(..., mode="r|", filter="data")</code> inside a sibling temporary directory (converting <code>tarfile</code> extraction errors such as unsafe symlinks into <code>JobError</code> / exit <code>2</code>). <code>.reprojob-commit</code> and a canonical SHA-256 content inventory (<code>&lt;data_dir&gt;/.reprojob-inventories/&lt;branch-sha256&gt;.json</code>) are computed over every extracted file and internal symlink before atomically swapping the directory into <code>&lt;data_dir&gt;/&lt;branch&gt;</code>. Stale files from previous revisions cannot persist.</li>
+<li>
+<p>At run time, <code>before = snapshot(work)</code> runs <strong>before</strong> <code>mount_data()</code>, and <code>after = snapshot(work, skip_paths=...)</code> skips mounted data branch paths, ensuring consistent <code>inputs.files</code>, <code>results</code>, and zero redundant hashing across <code>symlink</code>, <code>hardlink</code>, and <code>copy</code> modes. <code>mount_data()</code> verifies every branch against its persisted content inventory before mounting (and re-verifies copied trees in <code>copy</code> mode), rejects symlinks escaping the fetched data tree, and replicates internal relative symlinks consistently across all three modes. <code>reprojob run</code> re-verifies the mounted data branch inventories after execution so shared-source mutations fail cleanly. <code>reprojob fetch</code> clears the write bits on fetched files and, except on Windows, on their directories; replacing the tree needs only its parent directory, and the old tree gets its write bits back while it is deleted. A <code>copy</code> mount is made writable for its owner again. A job running as root ignores the bits, so use <code>data_mode = "copy"</code> if such a job might write into mounted data paths.</p>
+</li>
+<li>
+<p><strong><code>SHA256SUMS</code> on fetch</strong>: when the extracted tree has a top-level <code>SHA256SUMS</code>, every listed path (<code>./</code> prefixes allowed) must be a safe relative path to a regular file with that SHA-256 before the swap; a bad line, a missing file or a different digest stops the fetch and leaves the old tree. Unlisted files are allowed, unlike <code>publish verify</code>, which also wants licence files and lists every data file.</p>
+</li>
+<li><strong>Data lock</strong>: <code>fetch</code> holds an exclusive <code>flock</code> on <code>&lt;data_dir&gt;/.reprojob-fetch.lock</code> while it swaps a tree and writes its inventory. On POSIX, <code>run</code> holds the same lock shared from mounting until the post-run inventory check, so a fetch cannot swap data under a running job. On Windows only <code>fetch</code> locks (<code>msvcrt</code> has no shared locks).</li>
+<li><strong>Crash window</strong>: the tree is swapped before the new inventory is renamed into place. A crash between the two leaves the new tree with the old inventory; the next <code>run</code> then refuses the data ("does not match its fetched inventory") until <code>fetch</code> runs again, so the window can stop a run but cannot let changed data through.</li>
+<li><strong>Exact checks on mounted data</strong>: the result snapshot leaves mounted data out, so an <code>expect_sha256</code> path under a mounted data branch is hashed directly in <code>work/</code> after the run.</li>
+</ol>
+<h2 id="offline-kaggle-kernel-lifecycle">Offline Kaggle Kernel Lifecycle<a class="headerlink" href="#offline-kaggle-kernel-lifecycle" title="Permanent link">&para;</a></h2>
+<ol>
+<li><strong>Deterministic bundle</strong>: <code>bundle()</code> reads both the job specification (<code>HEAD:&lt;jobs_dir&gt;/&lt;job&gt;.json</code>), repository config (unless <code>--config</code> or <code>REPROJOB_CONFIG</code> is explicitly passed), and input files from committed <code>HEAD</code> via NUL-delimited <code>git ls-tree -r -z</code> and <code>git show</code> (supporting non-ASCII paths and <code>--jobs-dir .</code>, rejecting committed symlinks <code>120000</code>, preserving <code>0o755</code> for <code>100755</code> executables, and refusing jobs that declare <code>data_branches</code>; attach large datasets via <code>kaggle.dataset_sources</code> after publishing with <code>reprojob publish kaggle</code>). It embeds the installed <code>reprojob</code> runtime modules under <code>_reprojob/reprojob/</code>, writes <code>BUNDLE_INFO.json</code> (including <code>files_sha256</code>, a hash of the sorted list of bundled file names only, the serialized configuration, canonical <code>kaggle</code> settings, and <code>reprojob_version</code>), and packs everything into a POSIX PAX tar archive with <code>mtime=0</code> and gzip <code>mtime=0</code> so identical inputs always produce the same <code>bundle_sha256</code> digest (the hash that covers file contents) and <code>kernel-metadata.json</code> settings. Kernel slugs and titles (<code>&lt;slug_prefix&gt;-&lt;job&gt;</code>) are bounded to <code>5</code>–<code>50</code> characters, and <code>--owner</code> is normalized to lower case in <code>"id"</code>.</li>
+<li><strong>Self-extracting execution</strong>: <code>build()</code> computes a canonical <code>execution_fingerprint</code> over <code>bundle_sha256</code>, <code>git_commit</code>, <code>job</code>, <code>kernel</code>, <code>kaggle</code> settings, and <code>reprojob_version</code>. The generated script verifies its own SHA-256, rejects unsafe archive members, extracts to a temporary directory, runs <code>python -m reprojob.run</code> with <code>REPROJOB_BACKEND=kaggle</code>, writes <code>kaggle_bootstrap.json</code> (recording <code>job</code>, <code>kernel</code>, <code>git_commit</code>, <code>bundle_sha256</code>, <code>execution_fingerprint</code>, <code>reprojob_version</code>, <code>result_dir</code>, and <code>run_job_exit</code>), and always exits <code>0</code> so Kaggle retains outputs even if the job fails.</li>
+<li><strong>Asynchronous submit/collect with receipts</strong>: <code>submit</code> pushes the private kernel, persists a submit receipt (default <code>out/kaggle/receipts/&lt;job&gt;.json</code> or <code>--receipt</code>) containing <code>receipt_version</code>, <code>job</code>, <code>kernel</code>, <code>ref</code>, <code>provider_version</code>, <code>git_commit</code>, <code>bundle_sha256</code>, <code>execution_fingerprint</code>, <code>result_dir</code>, <code>kaggle</code>, <code>reprojob_version</code>, and <code>submitted_utc</code>, and prints the summary JSON. The receipt path is checked before the push and always holds the latest receipt; every receipt is also written to <code>&lt;name&gt;.&lt;submission_id&gt;.json</code> beside it, and a file already at the path is kept the same way, so a later submit replaces no earlier receipt. <code>collect</code> returns exit code <code>75</code> (<code>EX_TEMPFAIL</code>) while <code>queued</code>, <code>running</code>, or <code>new_script</code>, refuses unbound collection unless <code>--expect-bundle</code> or <code>--allow-unbound</code> is explicitly given, refuses stale default receipts when <code>HEAD</code> or the committed bundle moved, refuses non-empty <code>--out</code> directories, downloads into a fresh empty staging directory, rejects empty downloads or symlinks, verifies inside staging, and atomically installs into <code>--out</code> only after verification succeeds.</li>
+<li><strong>Hardened verification (<code>verify</code>)</strong>: Before accepting downloaded outputs, <code>verify()</code> checks:<ul>
+<li><code>kaggle_bootstrap.json</code> and <code>&lt;result_dir&gt;/manifest.json</code> non-symlink status, readability, safe <code>result_dir</code> containment, required field types (<code>job</code>, <code>exit_code</code>, <code>timed_out</code>, <code>wall_seconds</code>, <code>git_commit</code>, <code>environment</code>, <code>results</code>), and agreement between <code>kaggle_bootstrap.json</code> (<code>job</code>, <code>run_job_exit</code>, <code>git_commit</code>) and <code>manifest.json</code> (<code>run_job_exit</code> is <code>2</code> when the manifest records a <code>post_run_error</code>, and verification then exits <code>2</code>)</li>
+<li><code>&lt;result_dir&gt;/results/</code> itself and every intermediate directory/entry via <code>safe_relpath()</code>, symlink rejection before <code>.resolve()</code>, <code>resolve().is_relative_to((res / "results").resolve())</code>, SHA-256 and <code>bytes</code> equality, no duplicate entries, and no unlisted extra files under <code>results/</code></li>
+<li><code>stdout.txt</code> and <code>stderr.txt</code> existence, non-symlink status, and exact SHA-256 match against <code>stdout_sha256</code> and <code>stderr_sha256</code></li>
+<li>Optional <code>expect_bundle</code> equality and full submit receipt binding (<code>job</code>, <code>kernel</code>, <code>bundle_sha256</code>, <code>execution_fingerprint</code>, <code>result_dir</code>, <code>git_commit</code>); unbound inspections are explicitly marked <code>"binding": "unbound"</code> and <code>"unbound": true</code></li>
+<li>What this does not cover: past the bundle and receipt binding, <code>verify</code> trusts the kernel's own <code>manifest.json</code>; it shows the downloaded files are the ones that manifest lists, not that the job computed them honestly. Kaggle mounts the current version of each <code>kaggle.dataset_sources</code> dataset when the kernel runs and the push API does not return those versions, so the receipt records dataset sources by name only.</li>
+</ul>
+</li>
+</ol>
+<h2 id="verified-private-dataset-publishing">Verified Private Dataset Publishing<a class="headerlink" href="#verified-private-dataset-publishing" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Pre-upload integrity</strong>: <code>publish.verify()</code> requires <code>SHA256SUMS</code> and all configured <code>required_files</code> (default: <code>README.md</code>, <code>LICENSE</code>), validates <code>required_files</code>, <code>meta_files</code>, and <code>meta_dirs</code> with <code>safe_relpath()</code> (normalizing <code>./</code> prefixes), accepts <code>./</code> relative prefixes in <code>SHA256SUMS</code> while normalizing and rejecting duplicates, rejects symlinks and path traversal, verifies companion checksum files matching <code>sidecar_suffix</code> (supporting filenames with spaces), and rejects any unlisted data file outside <code>meta_files</code>/<code>meta_dirs</code>.</li>
+<li><strong>CLI config &amp; exit codes</strong>: <code>reprojob publish</code> accepts <code>--root</code> (defaulting to the current working directory) for project config discovery and exits <code>2</code> on <code>ConfigError</code> or invalid CLI/usage arguments (<code>PublishUsageError</code>) and <code>1</code> on verification or remote runtime errors (<code>PublishError</code>).</li>
+<li><strong>Zero-secret OIDC exchange</strong>: On GitHub Actions with <code>permissions: id-token: write</code>, <code>hf_token()</code> requires <code>https://</code> for both <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>hub_url</code>, refuses HTTP redirects on credentialed calls (<code>_NoRedirectHandler</code>), exchanges the short-lived OIDC ID token (JWT) for a repo-scoped Hugging Face Trusted Publisher token (skipping <code>create_repo</code> and <code>create_tag</code>, so the private repo must exist beforehand), and falls back cleanly to <code>REPROJOB_HF_TOKEN</code> / <code>HF_TOKEN</code> without printing secrets.</li>
+<li><strong>Non-mutating staging</strong>: Both <code>publish_hf()</code> and <code>publish_kaggle()</code> stage uploads in a temporary directory (using hard links with copy fallback and excluding generated <code>publish-metadata.json</code> / <code>dataset-metadata.json</code> from linking) so the input checkout is never modified.</li>
+<li><strong>Private-only and SDK response enforcement</strong>: Both publishers check existing repository visibility before uploading — including paginated listing across all pages on Kaggle — and refuse to touch any public dataset. <code>publish_kaggle()</code> also inspects and normalizes the SDK response from <code>dataset_create_new</code> / <code>dataset_create_version</code>, rejecting structured errors even when no exception is raised and recording <code>remote_ref</code>, <code>remote_url</code>, and <code>remote_version</code> (leaving <code>remote_version</code> as <code>None</code> when the SDK response omits it rather than falling back to the pre-upload version).</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      MIT License
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["content.action.edit","content.code.copy","navigation.sections","navigation.top","search.highlight"],"redirect":null,"search":"../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.3509a7a6.min.js"></script>
+      
+      
+    
+  </body>
+</html>
